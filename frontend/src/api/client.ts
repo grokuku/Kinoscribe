@@ -91,6 +91,9 @@ export const api = {
   },
   getTask: (id: string) => request<Task>(`/tasks/${id}`),
   getTaskProgress: (id: string) => request<TaskProgress>(`/tasks/${id}/progress`),
+  cancelTask: (taskId: string) =>
+    request<{ status: string; task_id: string }>(`/tasks/${taskId}/cancel`, { method: 'POST' }),
+  taskEventStream: (taskId: string) => new EventSource(`/api/tasks/${taskId}/events`),
   deleteTask: (taskId: string) =>
     request<void>(`/tasks/${taskId}`, { method: 'DELETE' }),
   fetchTaskContent: (taskId: string) =>

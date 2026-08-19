@@ -52,7 +52,7 @@ DEFAULTS: List[dict] = [
     },
     {
         "key": "openai_refine_model",
-        "default": "",
+        "default": env_settings.openai_refine_model,
         "description": "Modèle pour la passe d'affinage (si différent, laisser vide = même modèle)",
         "input_type": "text",
         "category": "llm",

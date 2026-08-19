@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import type { Film, Task, TaskProgress, GlossaryEntry, SubtitleLine } from '../types';
+import type { Film, Task, TaskProgress, TaskStatus, GlossaryEntry, SubtitleLine } from '../types';
 import { api } from '../api/client';
 
 /** Generic fetch-on-mount hook */
@@ -90,7 +90,7 @@ export function useLiveTranslation(taskId: string, intervalMs = 2500) {
   // Use the existing polling hook for status/progress
   const { progress } = useTaskPolling(taskId, 2000);
 
-  const isActive = progress !== null && !['completed', 'failed'].includes(progress.status);
+  const isActive = progress !== null && !['completed', 'failed', 'cancelled'].includes(progress.status);
 
   useEffect(() => {
     if (!taskId) return;
@@ -159,7 +159,7 @@ export function useTaskPolling(taskId: string, intervalMs = 2000) {
       try {
         const p = await api.getTaskProgress(taskId);
         setProgress(p);
-        if (p.status === 'completed' || p.status === 'failed') {
+        if (p.status === 'completed' || p.status === 'failed' || p.status === 'cancelled') {
           stopPolling();
         }
       } catch {
@@ -244,4 +244,104 @@ export function useTaskEvents() {
   }, []);
 
   return { tasks, connected, hasActive };
+}
+
+/**
+ * Per-task SSE stream of live translation events.
+ * Merges "line" events into the live subtitle list (by index), forwards
+ * status/progress updates, and exposes terminal state (cancelled/done).
+ */
+export function useTaskEventStream(taskId: string) {
+  const [lines, setLines] = useState<SubtitleLine[]>([]);
+  const [taskStatus, setTaskStatus] = useState<TaskStatus | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [connected, setConnected] = useState(false);
+  const [isActive, setIsActive] = useState(true);
+  const [isCancelled, setIsCancelled] = useState(false);
+
+  useEffect(() => {
+    if (!taskId) return;
+
+    const es = api.taskEventStream(taskId);
+
+    es.onopen = () => setConnected(true);
+
+    es.onmessage = (event) => {
+      let data: any;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!data || !data.type) return;
+
+      if (data.type === 'line' && typeof data.index === 'number') {
+        setLines((prev) => {
+          const existing = prev.findIndex((l) => l.index === data.index);
+          const line: SubtitleLine = {
+            index: data.index,
+            start: data.start ?? '',
+            end: data.end ?? '',
+            text: data.text ?? '',
+          };
+          if (existing === -1) {
+            // Insert in index order to keep the viewer stable
+            const next = [...prev, line];
+            next.sort((a, b) => a.index - b.index);
+            return next;
+          }
+          const next = [...prev];
+          next[existing] = line;
+          return next;
+        });
+      } else if (data.type === 'status') {
+        if (data.status) setTaskStatus(data.status as TaskStatus);
+        if (typeof data.progress_pct === 'number') setProgress(data.progress_pct);
+        if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
+          setIsActive(false);
+        }
+        if (data.status === 'cancelled') setIsCancelled(true);
+      } else if (data.type === 'cancelled') {
+        setIsCancelled(true);
+        setIsActive(false);
+        setTaskStatus('cancelled');
+      } else if (data.type === 'heartbeat') {
+        // keep-alive, no-op
+      }
+    };
+
+    es.onerror = () => {
+      setConnected(false);
+      // EventSource auto-reconnects
+    };
+
+    return () => {
+      es.close();
+    };
+  }, [taskId]);
+
+  return { lines, taskStatus, progress, connected, isActive, isCancelled };
+}
+
+/**
+ * Mutation hook to cancel a running task.
+ */
+export function useCancelTask() {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const cancelTask = useCallback(async (taskId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      await api.cancelTask(taskId);
+    } catch (e: any) {
+      setError(e.message || 'Échec de l\'annulation');
+      throw e;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  return { cancelTask, loading, error };
 }

@@ -29,6 +29,7 @@ class TaskStatus(str, Enum):
     rescanning = "rescanning"
     completed = "completed"
     failed = "failed"
+    cancelled = "cancelled"
 
 
 class TaskType(str, Enum):

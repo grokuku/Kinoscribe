@@ -6,7 +6,7 @@ and CPS-aware quality control.
 
 import json
 import asyncio
-from typing import List, Optional
+from typing import Callable, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -14,6 +14,7 @@ from app.models.database import Character, Film, GlossaryEntry, TranslationTask
 from app.services.llm_provider import LLMProvider, Message
 from app.services.subtitle_service import SubtitleLine, ParsedSubtitle, SubtitleService
 from app.services.context_service import ContextService
+from app.services.cancellation import CancellationToken, TranslationCancelled
 
 logger = get_logger(__name__)
 
@@ -42,6 +43,8 @@ class TranslationService:
         think: Optional[bool] = False,
         db_session: Optional[AsyncSession] = None,
         ref_tracks: Optional[dict[str, dict[int, str]]] = None,
+        event_sink: Optional[Callable[[dict], None]] = None,
+        cancellation_token: Optional[CancellationToken] = None,
     ) -> List[SubtitleLine]:
         """
         Full translation pipeline with sliding window.
@@ -51,6 +54,10 @@ class TranslationService:
             think: Enable reasoning mode. False = draft (fast), True = refine (slow).
             ref_tracks: Optional reference translations from other subtitle tracks.
                         Format: {lang_code: {line_index: text}}
+            event_sink: Optional callable receiving dict events (line/status/cancelled)
+                         for real-time streaming.
+            cancellation_token: Optional cooperative cancellation flag checked
+                                between windows and during streaming.
         """
         target_lang = film.target_language
         source_lang = task.source_language or film.source_language
@@ -79,12 +86,16 @@ class TranslationService:
             # Previous translated lines as context window
             context_window = translated[-window_size:] if len(translated) > window_size else translated
 
+            # Cooperative cancellation check at window start
+            if cancellation_token and cancellation_token.is_cancelled():
+                raise TranslationCancelled()
+
             try:
                 max_retries = 3
                 translated_batch = None
                 for attempt in range(max_retries):
                     try:
-                        translated_batch = await self._translate_batch(
+                        translated_batch = await self._translate_batch_stream(
                             batch=batch,
                             context_window=context_window,
                             source_language=source_lang,
@@ -95,9 +106,13 @@ class TranslationService:
                             think=think,
                             ref_tracks=ref_tracks,
                             temperature=temperature,
+                            event_sink=event_sink,
+                            cancellation_token=cancellation_token,
                         )
                         translated.extend(translated_batch)
                         break
+                    except TranslationCancelled:
+                        raise
                     except Exception as e:
                         if attempt < max_retries - 1:
                             delay = (attempt + 1) * 1.5
@@ -110,6 +125,14 @@ class TranslationService:
                             await asyncio.sleep(delay)
                         else:
                             raise
+            except TranslationCancelled:
+                # Persist cancelled state before propagating. The 'cancelled'
+                # event is published exactly once by the caller workflow's
+                # except block in tasks.py — avoid duplicating it here.
+                task.status = "cancelled"
+                if db_session:
+                    await db_session.commit()
+                raise
             except Exception as e:
                 logger.error(
                     "Batch translation failed after retries, keeping originals",
@@ -123,6 +146,15 @@ class TranslationService:
             progress = int(((i + len(batch)) / total) * 100)
             task.progress_pct = min(progress, 99)  # Keep at 99 until fully done
             task.translated_lines = len(translated)
+
+            if event_sink:
+                event_sink({
+                    "type": "status",
+                    "status": task.status or "translating",
+                    "progress_pct": task.progress_pct,
+                    "translated_lines": len(translated),
+                    "total_lines": total,
+                })
 
             # Write partial draft SRT for live preview
             if task.draft_path and translated:
@@ -151,8 +183,177 @@ class TranslationService:
         task.progress_pct = 100
         if db_session:
             await db_session.commit()
+        if event_sink:
+            event_sink({"type": "status", "status": "completed", "progress_pct": 100})
         logger.info("Translation complete", task_id=task.id, lines=total)
         return translated
+
+    @staticmethod
+    def _iter_complete_line_objects(buf: str, start: int = 0):
+        """Incrementally extract complete {"index": n, "text": "..."} objects.
+
+        Robust to streaming truncation: only fully-formed line objects are
+        yielded; a trailing incomplete object is left for the next chunk.
+        Escaped quotes inside text (\\") are handled correctly via
+        json.JSONDecoder.raw_decode. `start` skips already-scanned buffer.
+        """
+        for index, text, _end in TranslationService._iter_line_objects_with_pos(buf, start):
+            yield index, text
+
+    @staticmethod
+    def _iter_line_objects_with_pos(buf: str, start: int = 0):
+        """Yield (index, text, end_pos) for each complete line object in buf."""
+        decoder = json.JSONDecoder()
+        pos = start
+        while True:
+            start_idx = buf.find('{"index"', pos)
+            if start_idx == -1:
+                return
+            try:
+                obj, end = decoder.raw_decode(buf, start_idx)
+            except json.JSONDecodeError:
+                # Incomplete trailing object — stop, keep the rest for next chunk
+                return
+            try:
+                index = int(obj.get("index", 0))
+            except (ValueError, TypeError):
+                index = 0
+            yield index, obj.get("text", ""), end
+            pos = end
+
+    async def _translate_batch_stream(
+        self,
+        batch: List[SubtitleLine],
+        context_window: List[SubtitleLine],
+        target_language: str,
+        char_context: str,
+        glossary_context: str,
+        lore_summary: str,
+        think: Optional[bool] = False,
+        ref_tracks: Optional[dict[str, dict[int, str]]] = None,
+        source_language: str = "en",
+        temperature: float = 0.3,
+        event_sink: Optional[Callable[[dict], None]] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> List[SubtitleLine]:
+        """Stream a batch, publishing each completed line as an SSE event.
+
+        Tokens are accumulated and incrementally parsed. As soon as a complete
+        line object {"index", "text"} is seen, an SSE "line" event is pushed
+        (with start/end timestamps from the source batch line). At the end, the
+        accumulated buffer is parsed through _parse_json_response so the DB/draft
+        written lines remain the single source of truth.
+        """
+        # Format previous context (same as _translate_batch)
+        ctx_text = ""
+        if context_window:
+            ctx_text = "\n".join(
+                f"[{l.index}] {l.text}"
+                for l in context_window[-10:]
+            )
+
+        lines_text = "\n".join(
+            f"[{l.index}] {l.text}"
+            for l in batch
+        )
+
+        system_msg = (
+            "You are an expert film subtitle translator specializing in French localization.\n"
+            "Translate the following English dialogue into idiomatic, natural French.\n\n"
+            "RÈGLES ESSENTIELLES :\n"
+            "1. TOUT le texte doit être en français. Ne JAMAIS laisser de l'anglais,\n"
+            "   sauf les noms propres de personnages ou de lieux.\n"
+            "2. Les expressions idiomatiques doivent être traduites par leur ÉQUIVALENT\n"
+            "   naturel en français, PAS mot à mot.\n"
+            "3. Si tu ne connais pas l'équivalent exact d'une expression, adapte le SENS\n"
+            "   de façon naturelle — ne fais JAMAIS de traduction littérale.\n"
+            "4. Préserve le ton, la personnalité et le registre de chaque personnage.\n"
+            "5. Respecte les genres des personnages pour l'accord grammatical.\n"
+            "6. Utilise le glossaire pour la cohérence des termes récurrents.\n"
+            "7. Chaque sous-titre doit être concis — cible < 25 car/sec.\n"
+            "8. Réponds UNIQUEMENT en JSON : {\"lines\": [{\"index\": int, \"text\": str}]}.\n"
+            "9. Les lignes vides (sans dialogue) → \"text\": \"\"."
+        )
+
+        user_parts = []
+        if lore_summary:
+            user_parts.append(f"CONTEXTE DE L'HISTOIRE :\n{lore_summary}\n")
+        if char_context:
+            user_parts.append(f"PROFILS DES PERSONNAGES :\n{char_context}\n")
+        if glossary_context:
+            user_parts.append(f"GLOSSAIRE :\n{glossary_context}\n")
+        if ref_tracks:
+            ref_parts = []
+            for lang, idx_map in list(ref_tracks.items())[:2]:
+                lang_refs = []
+                for line in batch:
+                    ref_text = idx_map.get(line.index, "")
+                    if ref_text.strip():
+                        lang_refs.append(f"[{line.index}] {lang.upper()}: {ref_text}")
+                if lang_refs:
+                    ref_parts.extend(lang_refs)
+            if ref_parts:
+                user_parts.append(
+                    "TRADUCTIONS DE RÉFÉRENCE (autres langues, pour contexte — ne pas copier) :\n" +
+                    "\n".join(ref_parts) + "\n"
+                )
+        if ctx_text:
+            user_parts.append(f"LIGNES DÉJÀ TRADUITES (pour cohérence) :\n{ctx_text}\n")
+
+        user_parts.append(
+            f"TRADUIRE DU {source_language.upper()} VERS LE {target_language.upper()} :\n{lines_text}"
+        )
+
+        messages = [
+            Message(role="system", content=system_msg),
+            Message(role="user", content="\n".join(user_parts)),
+        ]
+
+        line_by_index = {l.index: l for l in batch}
+
+        buf = ""
+        scanned = 0
+        async for delta in self.llm.chat_stream(
+            messages, temperature=temperature, think=think
+        ):
+            if cancellation_token and cancellation_token.is_cancelled():
+                raise TranslationCancelled()
+            buf += delta
+            for index, text, end in self._iter_line_objects_with_pos(buf, scanned):
+                if event_sink:
+                    src_line = line_by_index.get(index)
+                    event_sink({
+                        "type": "line",
+                        "index": index,
+                        "start": src_line.start_ms if src_line else None,
+                        "end": src_line.end_ms if src_line else None,
+                        "text": text,
+                    })
+                scanned = end
+
+        # Authority path — same parsing as _translate_batch for DB/draft consistency
+        parsed_response = self._parse_json_response(buf)
+
+        translated_map: dict[int, str] = {}
+        for item in parsed_response.get("lines", []):
+            try:
+                idx = int(item.get("index", 0))
+                translated_map[idx] = item.get("text", "")
+            except (ValueError, TypeError):
+                continue
+
+        result = []
+        for line in batch:
+            new_text = translated_map.get(line.index, line.text)
+            result.append(SubtitleLine(
+                index=line.index,
+                start_ms=line.start_ms,
+                end_ms=line.end_ms,
+                text=new_text,
+                raw_text=new_text,
+                style=line.style,
+            ))
+        return result
 
     async def _translate_batch(
         self,
@@ -276,6 +477,8 @@ class TranslationService:
         temperature: float = 0.3,
         think: Optional[bool] = True,
         db_session: Optional[AsyncSession] = None,
+        event_sink: Optional[Callable[[dict], None]] = None,
+        cancellation_token: Optional[CancellationToken] = None,
     ) -> List[SubtitleLine]:
         """
         Refine pass: review and improve the draft translation.
@@ -298,6 +501,9 @@ class TranslationService:
 
         for i in range(0, total, batch_size):
             batch = translated_lines[i:i + batch_size]
+
+            if cancellation_token and cancellation_token.is_cancelled():
+                raise TranslationCancelled()
 
             lines_text = "\n".join(
                 f"[{l.index}] {l.start_ms}->{l.end_ms}ms | {l.text}"
@@ -373,6 +579,14 @@ class TranslationService:
 
             progress = int(((i + len(batch)) / total) * 100)
             task.progress_pct = min(progress, 99)
+            if event_sink:
+                event_sink({
+                    "type": "status",
+                    "status": task.status or "refining",
+                    "progress_pct": task.progress_pct,
+                    "translated_lines": len(refined),
+                    "total_lines": total,
+                })
             logger.debug("Refine progress", pct=task.progress_pct, lines_done=len(refined))
             if db_session:
                 await db_session.commit()
@@ -380,6 +594,8 @@ class TranslationService:
         task.progress_pct = 100
         if db_session:
             await db_session.commit()
+        if event_sink:
+            event_sink({"type": "status", "status": "completed", "progress_pct": 100})
         logger.info("Refine pass complete", task_id=task.id, lines=len(refined))
         return refined
 

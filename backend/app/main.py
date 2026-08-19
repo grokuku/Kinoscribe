@@ -179,7 +179,7 @@ async def _auto_scan_scheduler():
 
 app = FastAPI(
     title="Kinoscribe",
-    version="0.4.1",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -196,17 +196,21 @@ app.add_middleware(
 # ─── Routes ─────────────────────────────────────────────────────────────────
 
 app.include_router(films_router, prefix="/api")
+# events_router (global SSE GET /api/tasks/events) must be registered BEFORE
+# tasks_router so the static route /api/tasks/events is matched before the
+# parameterised route GET /api/tasks/{task_id}. Otherwise get_task(task_id="events")
+# would capture the request and return a 404.
+app.include_router(events_router, prefix="/api")
 app.include_router(tasks_router, prefix="/api")
 app.include_router(settings_router, prefix="/api")
 app.include_router(libraries_router, prefix="/api")
-app.include_router(events_router, prefix="/api")
 
 
 @app.get("/")
 async def root():
     return {
         "message": "Kinoscribe is running",
-        "version": "0.4.1",
+        "version": "0.5.0",
         "docs": "/docs",
     }
 

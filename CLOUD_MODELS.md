@@ -1,5 +1,10 @@
 # Modèles Cloud Ollama — Kinoscribe
 
+> ⚠️ **ARCHIVÉ / OBSOLÈTE** — Ce document concernait l'écosystème Ollama. Kinoscribe a migré
+> vers un **provider LLM OpenAI-compatible** (OpenAI, OpenRouter, Together, ou tout serveur
+> compatible). Configurez plutôt `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`
+> (voir `README.md` et `backend/.env.example`). Ce fichier est conservé pour référence historique.
+
 > Dernière mise à jour : 19 avril 2026  
 > Source : API Ollama (`/v1/models`, `/api/tags`) + page [ollama.com/search?c=cloud](https://ollama.com/search?c=cloud)
 

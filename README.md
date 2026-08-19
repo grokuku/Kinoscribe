@@ -15,46 +15,47 @@
 - 📜 **Fenêtre glissante** — Chaque batch connaît les N lignes précédentes traduites
 - 📊 **Monitoring CPS** — Détecte les sous-titres trop denses pour leur timing
 - 📖 **Glossaire automatique** — Noms propres, argot et néologismes traduits de façon cohérente
-- 🔒 **Local-first** — Tout tourne en local via Ollama, zéro donnée dans le cloud
+- 🔌 **Provider LLM OpenAI-compatible** — OpenAI, OpenRouter, Together, ou tout serveur compatible (local inclus)
 - 🐳 **Docker** — `docker compose up` et c'est parti
 
 ## 🚀 Quick Start
 
 ```bash
-# Set your Ollama server URL
-export OLLAMA_URL=http://192.168.1.50:11434    # your existing Ollama server
+# Définissez votre clé API (ou une base URL OpenAI-compatible)
+export OPENAI_API_KEY=sk-...            # votre clé API
+# Optionnel : export OPENAI_BASE_URL=https://api.openai.com/v1
+# Optionnel : export OPENAI_MODEL=gpt-4o-mini
 
-# Check prerequisites (connectivity + model)
+# Vérification des prérequis (connectivité + modèle)
 ./setup.sh
 
-# Launch
+# Lancement
 docker compose up -d
 
-# Open http://localhost:3000
+# Ouvrez http://localhost:15000
 ```
 
 ## 📖 Workflow
 
-1. **Créer un film** — Titre, langue source/cible
-2. **Uploader un .srt** — SRT, VTT ou ASS
-3. **Lancer la traduction** — Kinoscribe :
+1. **Créer une bibliothèque (Library)** — Pointez vers un dossier de films (local, monté ou distant SSH/SMB)
+2. **Scanner la bibliothèque** — Kinoscribe détecte les films et leurs fichiers de sous-titres
+3. **Lancer la traduction** — Kinoscribe, pour chaque film :
    - Analyse les SDH pour identifier les locuteurs
    - Construit les profils de personnages (genre, personnalité)
    - Génère un résumé narratif (lore)
    - Construit un glossaire film-spécifique
-   - Traduit par batch avec fenêtre glissante
+   - Traduit par batch avec fenêtre glissante (2 passes : draft → refine)
    - Vérifie le CPS et écrit le fichier de sortie
 4. **Télécharger le résultat**
 
 ## 🏗️ Architecture
 
 ```
-┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐
-│  Frontend (Nginx)│────▶│  Backend (FastAPI)│────▶│  Ollama server   │
-│  :3000           │◀────│  :8000           │◀────│  (existing)      │
-└──────────────────┘     └──────────────────┘     └──────────────────┘
-     Volume: dist/           Volume: data/          On your network
-```
+┌──────────────────┐     ┌──────────────────┐     ┌──────────────────────────┐
+│  Frontend (Nginx)│────▶│  Backend (FastAPI)│────▶│  OpenAI-compatible API   │
+│  :15000          │◀────│  :8000           │◀────│  (OpenAI/OpenRouter/…)   │
+└──────────────────┘     └──────────────────┘     └──────────────────────────┘
+     Volume: dist/           Volume: data/                API distante ou locale
                                │
                           SQLite (data/)
 ```
@@ -63,11 +64,16 @@ docker compose up -d
 
 | Variable | Défaut | Description |
 |---|---|---|
-| `OLLAMA_MODEL` | `llama3` | Modèle LLM Ollama |
-| `OLLAMA_URL` | `http://host.docker.internal:11434` | URL of your existing Ollama server |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | URL d'une API compatible OpenAI (OpenAI, OpenRouter, Together, local…) |
+| `OPENAI_API_KEY` | *(vide)* | Clé API OpenAI / OpenRouter / Together |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Modèle principal de traduction |
+| `OPENAI_REFINE_MODEL` | *(vide = même modèle)* | Modèle optionnel pour la passe d'affinage |
 | `TARGET_LANG` | `fr` | Langue cible par défaut |
 | `CPS_LIMIT` | `25` | Limite caractères/seconde |
 | `SLIDING_WINDOW_SIZE` | `20` | Lignes de contexte glissant |
+| `SECRET_KEY` | *(change-me)* | **À définir obligatoirement en production** — chiffre les mots de passe SSH et données sensibles |
+
+> 🔐 **Production** : définissez toujours `SECRET_KEY` sur une longue chaîne aléatoire, et fournissez une vraie `OPENAI_API_KEY`.
 
 ## 🛠️ Dev (sans Docker)
 
@@ -84,6 +90,13 @@ npm install
 npm run dev
 ```
 
+## 🧪 Tests
+
+```bash
+cd backend
+python -m pytest
+```
+
 ## 📋 Roadmap
 
 - [x] Parser SRT/VTT/ASS + écriture
@@ -93,13 +106,13 @@ npm run dev
 - [x] Glossaire automatique
 - [x] Frontend React
 - [x] Docker Compose
+- [x] Provider OpenAI-compatible (migration depuis Ollama)
+- [x] Pipelines Library → Scan → Traduction
+- [x] Tests pytest (backend)
 - [ ] API TMDB (cast, metadata auto)
 - [ ] Cross-lingual gender analysis
-- [ ] Multi-provider (OpenAI, Anthropic)
-- [ ] Two-pass translation (Draft → Refine)
 - [ ] WebSocket suivi temps réel
 - [ ] Radarr/Sonarr integration
-- [ ] Tests
 
 ## License
 

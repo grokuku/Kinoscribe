@@ -157,9 +157,12 @@ class TestSDHExtraction:
         parsed = ParsedSubtitle(lines=lines, format="srt")
         cleaned = svc.clean_sdh_from_parsed(parsed)
 
-        assert len(cleaned.lines) == 2  # empty line removed
+        # All lines are preserved (indices/timing kept) so the translation batch
+        # mapping (index -> line) stays consistent with the original subtitle.
+        assert len(cleaned.lines) == 3  # empty line kept, not removed
         assert cleaned.lines[0].text == "Hello"
         assert cleaned.lines[1].text == "normal text"
+        assert cleaned.lines[2].text == ""  # pure sound-effect line becomes empty
 
     def test_extract_all_sdh_speakers_from_parsed(self):
         svc = SubtitleService()

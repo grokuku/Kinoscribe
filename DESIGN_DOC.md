@@ -1,5 +1,10 @@
 # Design Document: Kinoscribe
 
+> ⚠️ **Mise à jour (migration OpenAI)** : le backend utilise désormais un **provider
+> OpenAI-compatible** (`openai_base_url` / `openai_api_key` / `openai_model`), et non plus
+> Ollama. Les références à Ollama ci-dessous reflètent l'ancien design et restent valables pour
+> la couche d'abstraction « provider » (l'abstraction multi-provider est conservée).
+
 > **Last updated:** 2026-04-19 — Phase 1 complete, frontend + Docker added
 > **Current status:** Foundation solid, core engine + UI + Docker operational
 

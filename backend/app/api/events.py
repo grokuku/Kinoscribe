@@ -21,7 +21,7 @@ from app.core.logging import get_logger
 from app.models.database import TranslationTask, TaskStatusEnum as TSE
 
 logger = get_logger(__name__)
-router = APIRouter(prefix="/events", tags=["events"])
+router = APIRouter(prefix="/tasks/events", tags=["events"])
 
 # Tracking connected clients for cleanup
 _connected_clients: set[str] = set()

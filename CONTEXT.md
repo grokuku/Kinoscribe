@@ -119,7 +119,7 @@ backend/Dockerfile                   Python 3.11 slim + uv
 │  /api/libraries/   CRUD + sources + scan + progress + SSH test       │
 │  /api/tasks/       Upload + translate + start + download + install  │
 │  /api/settings/    CRUD + Ollama test + modèles                     │
-│  /api/events/      SSE task progress                                 │
+│  /api/tasks/events  SSE task progress                           │
 └──────────────────────────────────────────────────────────────────────┘
                               │
    ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌───────────┐

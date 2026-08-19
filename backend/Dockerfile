@@ -46,8 +46,9 @@ RUN mkdir -p /app/data/uploads /app/data/output /app/data/work /app/data/cache /
 
 # Environment defaults
 ENV DATABASE_URL=sqlite+aiosqlite:///./data/subtitle_translator.db \
-    OLLAMA_BASE_URL=http://ollama:11434 \
-    OLLAMA_MODEL=llama3 \
+    OPENAI_BASE_URL=https://api.openai.com/v1 \
+    OPENAI_MODEL=gpt-4o-mini \
+    OPENAI_REFINE_MODEL= \
     DEBUG=false
 
 EXPOSE 8000

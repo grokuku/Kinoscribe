@@ -108,6 +108,8 @@ def clean_sdh_tags(text: str) -> str:
     text = re.sub(r'[\[(][A-Z\s]+[\])]:\s*', '', text)
     # Remove sound descriptions (thunder rumbling), [gasps], etc.
     text = re.sub(r'[\[(][^)\]]*[\])]', '', text)
+    # Collapse whitespace left behind by removed tags (e.g. double spaces)
+    text = re.sub(r'\s+', ' ', text)
     return text.strip()
 
 

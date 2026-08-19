@@ -1,8 +1,8 @@
 import { useParams, Link } from 'react-router-dom';
-import { useTask, useLiveTranslation } from '../hooks/useApi';
+import { useTask, useLiveTranslation, useTaskEventStream, useCancelTask } from '../hooks/useApi';
 import { StatusBadge, TaskProgressBar } from '../components/TaskStatus';
 import SubtitleViewer from '../components/SubtitleViewer';
-import { CheckCircle2, ArrowLeft, ExternalLink, Loader2, AlertCircle } from 'lucide-react';
+import { CheckCircle2, ArrowLeft, ExternalLink, Loader2, AlertCircle, XCircle } from 'lucide-react';
 
 export default function TaskLivePage() {
   const { taskId } = useParams<{ taskId: string }>();
@@ -10,15 +10,53 @@ export default function TaskLivePage() {
   // Fetch task metadata (for film title, etc.)
   const { data: task, loading: taskLoading, error: taskError } = useTask(taskId ?? '');
 
-  // Live content polling
+  // Live content polling (fallback)
   const {
-    lines,
+    lines: pollLines,
     loading: contentLoading,
     error: contentError,
-    taskStatus,
-    progress,
-    isActive,
+    taskStatus: pollStatus,
+    progress: pollProgress,
+    isActive: pollIsActive,
   } = useLiveTranslation(taskId ?? '');
+
+  // Real-time per-task SSE stream (preferred source for live lines)
+  const stream = useTaskEventStream(taskId ?? '');
+
+  // Cancel action
+  const { cancelTask, loading: cancelLoading, error: cancelError } = useCancelTask();
+
+  // Merge SSE + polling: prefer the live stream only when it actually has
+  // data. Opening a task that is ALREADY terminal connects the SSE stream but
+  // it never replays past events (pub/sub is real-time only), so stream.lines
+  // stays empty. In that case fall back to pollLines so the page still shows
+  // the translated lines instead of "0 ligne".
+  const hasStreamData = stream.connected && stream.lines.length > 0;
+  const lines = hasStreamData ? stream.lines : pollLines;
+  const taskStatus = stream.taskStatus ?? pollStatus ?? task?.status ?? null;
+  const progress = hasStreamData ? stream.progress : pollProgress;
+  const isCancelled = stream.isCancelled || taskStatus === 'cancelled';
+  const isTerminal = taskStatus === 'completed' || taskStatus === 'failed' || isCancelled;
+  const isActive = (hasStreamData ? stream.isActive : pollIsActive) && !isCancelled;
+
+  const showCancel =
+    taskStatus === 'translating' ||
+    taskStatus === 'analyzing_context' ||
+    taskStatus === 'refining' ||
+    taskStatus === 'pending' ||
+    taskStatus === 'extracting' ||
+    taskStatus === 'transcribing' ||
+    taskStatus === 'installing';
+  const isCancelling = cancelLoading;
+
+  const handleCancel = async () => {
+    if (!taskId) return;
+    try {
+      await cancelTask(taskId);
+    } catch {
+      // error surfaced via cancelError
+    }
+  };
 
   // Loading state (initial)
   if (taskLoading && !task) {
@@ -55,8 +93,7 @@ export default function TaskLivePage() {
     );
   }
 
-  const isTerminal = taskStatus === 'completed' || taskStatus === 'failed';
-  const isError = !!contentError;
+  const isError = !!contentError || !!cancelError;
 
   return (
     <div className="animate-fade-in max-w-4xl mx-auto space-y-6">
@@ -93,13 +130,30 @@ export default function TaskLivePage() {
             </div>
           </div>
 
-          {/* Line count */}
-          <div className="flex items-center gap-2 flex-shrink-0">
-            <div className="text-right">
-              <div className="text-2xl font-bold tabular-nums text-gray-100">
-                {lines.length}
+          {/* Actions */}
+          <div className="flex items-center gap-3 flex-shrink-0">
+            {showCancel && (
+              <button
+                onClick={handleCancel}
+                disabled={isCancelling}
+                className="btn-secondary !border-red-500/40 !text-red-400 hover:!bg-red-500/10 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2"
+              >
+                {isCancelling ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <XCircle className="w-4 h-4" />
+                )}
+                Annuler la traduction
+              </button>
+            )}
+            {/* Line count */}
+            <div className="flex items-center gap-2">
+              <div className="text-right">
+                <div className="text-2xl font-bold tabular-nums text-gray-100">
+                  {lines.length}
+                </div>
+                <div className="text-xs text-gray-500">lignes traduites</div>
               </div>
-              <div className="text-xs text-gray-500">lignes traduites</div>
             </div>
           </div>
         </div>
@@ -114,12 +168,12 @@ export default function TaskLivePage() {
         {isError && (
           <div className="flex items-start gap-3 px-4 py-3 bg-red-500/10 ring-1 ring-red-500/20 rounded-xl text-sm text-red-400">
             <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
-            <span>{contentError}</span>
+            <span>{cancelError || contentError}</span>
           </div>
         )}
       </div>
 
-      {/* Terminal state: completed */}
+      {/* Terminal state: completed / failed / cancelled */}
       {isTerminal && (
         <div className="glass-card p-6 text-center space-y-4">
           {taskStatus === 'completed' && (
@@ -153,6 +207,22 @@ export default function TaskLivePage() {
                 </Link>
               </div>
             </>
+          )}
+          {isCancelled && (
+            <div className="text-center">
+              <XCircle className="w-10 h-10 text-amber-400 mx-auto mb-3" />
+              <h2 className="text-lg font-semibold text-amber-300 mb-1">
+                Traduction annulée
+              </h2>
+              <p className="text-sm text-gray-500 max-w-md mx-auto mb-4">
+                La traduction a été arrêtée.
+                {lines.length > 0 ? ` ${lines.length} lignes ont été traduites.` : ''}
+              </p>
+              <Link to="/tasks" className="btn-secondary">
+                <ArrowLeft className="w-4 h-4" />
+                Retour aux tâches
+              </Link>
+            </div>
           )}
           {taskStatus === 'failed' && (
             <div className="text-center">

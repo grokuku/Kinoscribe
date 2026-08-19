@@ -7,12 +7,15 @@ import asyncio
 from typing import List, Optional
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
-from app.services.task_runner import start_task
+from app.services.task_runner import start_task, get_cancellation_token, cancel_task
+from app.services.task_events import task_event_hub, drain_task_events
+from app.services.cancellation import CancellationToken, TranslationCancelled
 from app.core.database import get_session
 from app.models.database import Film, TranslationTask, TaskStatusEnum, GlossaryEntry
 from app.models.schemas import TaskOut, TaskProgressOut, GlossaryEntryOut
@@ -302,6 +305,59 @@ async def get_task_progress(
     return task
 
 
+@router.post("/{task_id}/cancel")
+async def cancel_translation(
+    task_id: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Cancel a running task.
+
+    Requests cooperative cancellation (CancellationToken) so the translation
+    loop can persist task.status='cancelled' cleanly. Falls back to
+    asyncio.Task.cancel() after a short grace period. Returns a snapshot of
+    the task with its (possibly still transient) status.
+    """
+    task = await session.get(TranslationTask, task_id)
+    if not task:
+        raise HTTPException(404, "Task not found")
+
+    running = cancel_task(task_id)
+    if not running:
+        # Not running in-process — but still allow marking a non-terminal task cancelled
+        if task.status not in ("completed", "cancelled", "failed"):
+            task.status = "cancelled"
+            await session.commit()
+        return {
+            "status": "cancelled" if task.status in ("cancelled", "completed", "failed") else "cancelling",
+            "task_id": task_id,
+        }
+
+    # Cooperative cancellation requested; task will commit 'cancelled' soon
+    return {"status": "cancelling", "task_id": task_id}
+
+
+@router.get("/{task_id}/events")
+async def get_task_events(
+    task_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    """Per-task SSE stream of live translation events (lines/status/cancelled)."""
+    task = await session.get(TranslationTask, task_id)
+    if not task:
+        raise HTTPException(404, "Task not found")
+    return StreamingResponse(
+        drain_task_events(task_id, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable nginx buffering
+        },
+    )
+
+
 @router.get("/{task_id}/glossary", response_model=List[GlossaryEntryOut])
 async def get_task_glossary(
     task_id: str,
@@ -564,6 +620,9 @@ async def _run_translation_workflow(task_id: str):
     from app.core.database import async_session
 
     async with async_session() as session:
+        event_sink = lambda ev: task_event_hub.publish(task_id, ev)
+        token = get_cancellation_token(task_id)
+
         # Ensure settings exist
         await settings_service.seed_if_empty(session)
 
@@ -720,6 +779,8 @@ async def _run_translation_workflow(task_id: str):
                 think=False,
                 db_session=session,
                 ref_tracks=ref_tracks,
+                event_sink=event_sink,
+                cancellation_token=token,
             )
 
             # ── Phase 4: Refine pass (optional) ─────────────────────
@@ -741,6 +802,8 @@ async def _run_translation_workflow(task_id: str):
                     temperature=temperature,
                     think=False,
                     db_session=session,
+                    event_sink=event_sink,
+                    cancellation_token=token,
                 )
 
             # ── Phase 5: Write output (versioned) ────────────────
@@ -766,6 +829,16 @@ async def _run_translation_workflow(task_id: str):
                 ref_langs=list(ref_tracks.keys()) if ref_tracks else None,
             )
 
+        except (TranslationCancelled, asyncio.CancelledError):
+            # Task was cancelled — persist cancelled state and notify
+            logger.info("Translation workflow cancelled", task_id=task_id)
+            token.mark_honored()  # tell runner not to force-asyncio-cancel mid-commit
+            task = await session.get(TranslationTask, task_id)
+            if task:
+                task.status = "cancelled"
+                await session.commit()
+            task_event_hub.publish(task_id, {"type": "cancelled"})
+
         except Exception as e:
             logger.error("Translation workflow failed", task_id=task_id, error=str(e))
             task = await session.get(TranslationTask, task_id)
@@ -785,6 +858,9 @@ async def _run_improve_workflow(task_id: str):
     from app.core.database import async_session
 
     async with async_session() as session:
+        event_sink = lambda ev: task_event_hub.publish(task_id, ev)
+        token = get_cancellation_token(task_id)
+
         await settings_service.seed_if_empty(session)
 
         base_url = await settings_service.get(session, "openai_base_url")
@@ -910,6 +986,8 @@ async def _run_improve_workflow(task_id: str):
                 think=False,
                 db_session=session,
                 ref_tracks=ref_tracks,
+                event_sink=event_sink,
+                cancellation_token=token,
             )
 
             # Write output (versioned)
@@ -928,6 +1006,15 @@ async def _run_improve_workflow(task_id: str):
             await session.commit()
 
             logger.info("Improve workflow complete", task_id=task_id, output=output_path)
+
+        except (TranslationCancelled, asyncio.CancelledError):
+            logger.info("Improve workflow cancelled", task_id=task_id)
+            token.mark_honored()  # runner must not force-asyncio-cancel mid-commit
+            task = await session.get(TranslationTask, task_id)
+            if task:
+                task.status = "cancelled"
+                await session.commit()
+            task_event_hub.publish(task_id, {"type": "cancelled"})
 
         except Exception as e:
             logger.error("Improve workflow failed", task_id=task_id, error=str(e))
@@ -956,6 +1043,9 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
     from app.core.database import async_session
 
     async with async_session() as session:
+        event_sink = lambda ev: task_event_hub.publish(task_id, ev)
+        token = get_cancellation_token(task_id)
+
         await settings_service.seed_if_empty(session)
 
         base_url = await settings_service.get(session, "openai_base_url")
@@ -1151,6 +1241,7 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
                     window_size=window_size, batch_size=batch_size,
                     temperature=temperature, think=False,
                     db_session=session, ref_tracks=ref_tracks,
+                    event_sink=event_sink, cancellation_token=token,
                 )
 
                 task.progress_pct = 70
@@ -1167,6 +1258,7 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
                         task, film, translated_lines, parsed,
                         batch_size=batch_size, temperature=temperature,
                         think=False, db_session=session,
+                        event_sink=event_sink, cancellation_token=token,
                     )
 
                 task.progress_pct = 80
@@ -1217,6 +1309,15 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
 
             logger.info("Pipeline workflow complete", task_id=task_id,
                        output=output_path or "(no translation)")
+
+        except (TranslationCancelled, asyncio.CancelledError):
+            logger.info("Pipeline workflow cancelled", task_id=task_id)
+            token.mark_honored()  # runner must not force-asyncio-cancel mid-commit
+            task = await session.get(TranslationTask, task_id)
+            if task:
+                task.status = "cancelled"
+                await session.commit()
+            task_event_hub.publish(task_id, {"type": "cancelled"})
 
         except Exception as e:
             logger.error("Pipeline workflow failed", task_id=task_id, error=str(e))

@@ -1,8 +1,8 @@
 # ─── Kinoscribe — Docker Compose ───────────────────────────
 #
 # Usage:
-#   OLLAMA_URL=http://192.168.x.x:11434 docker compose up -d
-#   → http://localhost:3000
+#   OPENAI_API_KEY=sk-... docker compose up -d
+#   → http://localhost:15000
 #
 # Les images pré-buildées sont récupérées depuis GHCR.
 # Pour builder en local à la place, remplacez les sections `image:` par :
@@ -25,9 +25,10 @@ services:
       # - /path/to/your/films:/media/films:ro
     environment:
       - DATABASE_URL=sqlite+aiosqlite:///./data/subtitle_translator.db
-      - OLLAMA_BASE_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3}
-      - OLLAMA_REFINE_MODEL=${OLLAMA_MODEL:-llama3}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - OPENAI_REFINE_MODEL=${OPENAI_REFINE_MODEL:-}
       - DEFAULT_SOURCE_LANGUAGE=en
       - DEFAULT_TARGET_LANGUAGE=${TARGET_LANG:-fr}
       - CPS_LIMIT=25

@@ -66,8 +66,10 @@ export type TaskStatus =
   | 'transcribing'
   | 'syncing'
   | 'rescanning'
+  | 'installing'
   | 'completed'
-  | 'failed';
+  | 'failed'
+  | 'cancelled';
 
 export type TaskType =
   | 'translation'
@@ -162,7 +164,9 @@ export interface TranslationVersion {
 
 export interface SubtitleLine {
   index: number;
-  start: string;
-  end: string;
+  // Timestamps are numeric milliseconds from the backend (content + SSE),
+  // but can also be an empty string for blank lines.
+  start: number | string;
+  end: number | string;
   text: string;
 }

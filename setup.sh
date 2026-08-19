@@ -1,45 +1,38 @@
 #!/bin/bash
 # ─── Kinoscribe — Prerequisites Check ────────────────────────
-# Verifies that the Ollama server is reachable and the model is available.
+# Vérifie que l'API OpenAI-compatible est configurée (clé + base URL).
 # ──────────────────────────────────────────────────────────────
 
 set -e
 
-OLLAMA_URL="${OLLAMA_URL:-${OLLAMA_BASE_URL:-http://localhost:11434}}"
-MODEL="${OLLAMA_MODEL:-llama3}"
+BASE_URL="${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+API_KEY="${OPENAI_API_KEY:-}"
+MODEL="${OPENAI_MODEL:-gpt-4o-mini}"
 
 echo "🎬 Kinoscribe — Prerequisites Check"
 echo ""
 
-# Check Ollama connectivity
-echo "⏳ Checking Ollama at $OLLAMA_URL ..."
-if curl -sf --max-time 5 "$OLLAMA_URL/api/tags" > /dev/null 2>&1; then
-    echo "✅ Ollama is reachable"
-else
-    echo "❌ Cannot reach Ollama at $OLLAMA_URL"
+if [ -z "$API_KEY" ]; then
+    echo "⚠️  OPENAI_API_KEY n'est pas définie."
+    echo "   Définissez-la avant de lancer:  export OPENAI_API_KEY=sk-..."
+    echo "   (ou pointez OPENAI_BASE_URL vers une API locale sans clé)"
     echo ""
-    echo "   Make sure your Ollama server is running and set OLLAMA_URL:"
-    echo "   OLLAMA_URL=http://<your-server-ip>:11434 docker compose up -d"
-    exit 1
 fi
 
-# Check model availability
-echo "⏳ Checking model '$MODEL' ..."
-MODELS=$(curl -sf "$OLLAMA_URL/api/tags" | python3 -c "
-import sys, json
-data = json.load(sys.stdin)
-for m in data.get('models', []):
-    print(m.get('name', ''))
-" 2>/dev/null || echo "")
-
-if echo "$MODELS" | grep -q "$MODEL"; then
-    echo "✅ Model '$MODEL' is available"
+# Check API connectivity (list models endpoint)
+echo "⏳ Vérification de l'API OpenAI-compatible à $BASE_URL ..."
+if curl -sf --max-time 8 -H "Authorization: Bearer $API_KEY" "$BASE_URL/models" > /dev/null 2>&1; then
+    echo "✅ API $BASE_URL est joignable"
 else
-    echo "⚠️  Model '$MODEL' not found on the Ollama server."
-    echo "   Pull it first on the server:  ollama pull $MODEL"
-    echo "   Or set OLLAMA_MODEL to an existing model."
+    echo "⚠️  Impossible de joindre l'API à $BASE_URL (ou clé invalide)."
+    echo "   Vérifiez OPENAI_BASE_URL et OPENAI_API_KEY."
+    echo "   OPENAI_BASE_URL=$BASE_URL"
+    echo "   OPENAI_API_KEY=${API_KEY:+<définie>}${API_KEY:-<vide>}"
 fi
 
+echo "⏳ Modèle cible: '$MODEL'"
+echo "   (le modèle doit être disponible côté fournisseur; sinon ajustez OPENAI_MODEL)"
 echo ""
-echo "🚀 Ready! Start with:  docker compose up -d"
-echo "   Then open: http://localhost:3000"
+
+echo "🚀 Prêt ! Lancez avec:  docker compose up -d"
+echo "   Puis ouvrez: http://localhost:15000"

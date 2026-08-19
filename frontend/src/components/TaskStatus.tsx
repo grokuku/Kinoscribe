@@ -1,5 +1,5 @@
 import type { TaskStatus } from '../types';
-import { CheckCircle2, Loader2, AlertCircle, Clock, Brain, Pen, Sparkles, Disc, Mic, RefreshCw, ArrowLeftRight } from 'lucide-react';
+import { CheckCircle2, Loader2, AlertCircle, Clock, Brain, Pen, Sparkles, Disc, Mic, RefreshCw, ArrowLeftRight, XCircle } from 'lucide-react';
 
 const statusConfig: Record<TaskStatus, { label: string; color: string; icon: typeof Clock; glow: string }> = {
   pending:            { label: 'En attente',         color: 'text-gray-400 bg-gray-500/10',     glow: '', icon: Clock },
@@ -8,10 +8,12 @@ const statusConfig: Record<TaskStatus, { label: string; color: string; icon: typ
   refining:           { label: 'Affinage',           color: 'text-indigo-300 bg-indigo-500/10',   glow: 'shadow-indigo-500/20', icon: Sparkles },
   extracting:         { label: 'Extraction',         color: 'text-cyan-300 bg-cyan-500/10',       glow: 'shadow-cyan-500/20',   icon: Disc },
   transcribing:       { label: 'Transcription',      color: 'text-violet-300 bg-violet-500/10',   glow: 'shadow-violet-500/20', icon: Mic },
+  installing:         { label: 'Installation',       color: 'text-orange-300 bg-orange-500/10',   glow: 'shadow-orange-500/20',  icon: CheckCircle2 },
   syncing:            { label: 'Synchronisation',     color: 'text-amber-300 bg-amber-500/10',    glow: 'shadow-amber-500/20',  icon: ArrowLeftRight },
   rescanning:         { label: 'Rescan',              color: 'text-teal-300 bg-teal-500/10',      glow: 'shadow-teal-500/20',   icon: RefreshCw },
   completed:          { label: 'Terminé',             color: 'text-emerald-300 bg-emerald-500/10', glow: '', icon: CheckCircle2 },
   failed:             { label: 'Échoué',              color: 'text-red-300 bg-red-500/10',        glow: '', icon: AlertCircle },
+  cancelled:          { label: 'Annulé',              color: 'text-amber-300 bg-amber-500/10',    glow: '', icon: XCircle },
 };
 
 export function StatusBadge({ status }: { status: TaskStatus }) {
@@ -28,7 +30,7 @@ export function StatusBadge({ status }: { status: TaskStatus }) {
 export function TaskProgressBar({ status, progress }: { status: TaskStatus; progress: number }) {
   const cfg = statusConfig[status] ?? statusConfig.pending;
   const Icon = cfg.icon;
-  const animated = !['completed', 'failed'].includes(status);
+  const animated = !['completed', 'failed', 'cancelled'].includes(status);
 
   const barColor = status === 'failed'
     ? 'bg-red-500'

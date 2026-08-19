@@ -1,5 +1,9 @@
 # Kinoscribe — Phase 5 : Libraries + Context Enrichment
 
+> ⚠️ **Mise à jour (migration OpenAI)** : ce design reste valable pour les fonctionnalités
+> Libraries/Scan. Notez que le moteur LLM a depuis migré vers un provider **OpenAI-compatible**
+> (`OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL`), plus Ollama.
+
 > Design document — 19 avril 2026  
 > Status : **Proposal** — à valider avant implémentation
 

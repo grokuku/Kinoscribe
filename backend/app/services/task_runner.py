@@ -15,11 +15,24 @@ import asyncio
 from typing import Optional
 
 from app.core.logging import get_logger
+from app.services.cancellation import CancellationToken
 
 logger = get_logger(__name__)
 
 # In-process tracking of running tasks
 _running_tasks: dict[str, asyncio.Task] = {}
+
+# Per-task cooperative cancellation tokens
+_cancel_tokens: dict[str, CancellationToken] = {}
+
+
+def get_cancellation_token(task_id: str) -> CancellationToken:
+    """Return the cooperative cancellation token for a task, creating it if needed."""
+    token = _cancel_tokens.get(task_id)
+    if token is None:
+        token = CancellationToken()
+        _cancel_tokens[task_id] = token
+    return token
 
 
 def start_task(task_id: str, coro) -> asyncio.Task:
@@ -30,6 +43,9 @@ def start_task(task_id: str, coro) -> asyncio.Task:
         task_id: The TranslationTask ID from the DB.
         coro: The coroutine to run (e.g. _run_translation_workflow(task_id)).
     """
+    # Ensure a fresh cancellation token exists for this task run
+    _cancel_tokens[task_id] = CancellationToken()
+
     # Cancel existing task if already running (shouldn't happen, but safety)
     if task_id in _running_tasks and not _running_tasks[task_id].done():
         _running_tasks[task_id].cancel()
@@ -39,6 +55,7 @@ def start_task(task_id: str, coro) -> asyncio.Task:
 
     def _on_done(t: asyncio.Task):
         _running_tasks.pop(task_id, None)
+        _cancel_tokens.pop(task_id, None)
         if t.cancelled():
             logger.info("Task cancelled", task_id=task_id)
         elif exc := t.exception():
@@ -50,11 +67,39 @@ def start_task(task_id: str, coro) -> asyncio.Task:
 
 
 def cancel_task(task_id: str) -> bool:
-    """Cancel a running task. Returns True if task was found and cancelled."""
-    if task_id in _running_tasks and not _running_tasks[task_id].done():
-        _running_tasks[task_id].cancel()
-        return True
-    return False
+    """
+    Cancel a running task cooperatively, with asyncio cancel as fallback.
+
+    Requests the task's CancellationToken first so the translation loop can
+    persist task.status='cancelled' cleanly. If the task is still running after
+    a short grace period, falls back to asyncio.Task.cancel().
+
+    Returns True if a running task was found; False otherwise.
+    """
+    running = task_id in _running_tasks and not _running_tasks[task_id].done()
+    if not running:
+        return False
+
+    # Cooperative cancellation first
+    token = get_cancellation_token(task_id)
+    token.request_cancel()
+
+    async def _cancel_after_grace():
+        await asyncio.sleep(0.5)
+        # If the cooperative handler has already picked up the cancellation
+        # (it's persisting status='cancelled' in the workflow's except block),
+        # do NOT force asyncio.Task.cancel() — that would interrupt the commit
+        # and leave the task in a non-terminal state.
+        if token.is_honored():
+            logger.info("Cooperative cancellation honored, skipping fallback cancel", task_id=task_id)
+            return
+        task = _running_tasks.get(task_id)
+        if task and not task.done():
+            task.cancel()
+            logger.info("Fallback asyncio cancel triggered", task_id=task_id)
+
+    asyncio.create_task(_cancel_after_grace())
+    return True
 
 
 def is_running(task_id: str) -> bool:

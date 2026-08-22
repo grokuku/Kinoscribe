@@ -112,6 +112,10 @@ async def _migrate_phase5() -> None:
 
         task_new_columns = {
             "task_type": "TEXT DEFAULT 'translation'",
+            # Phase 6: started_at — marks when a task was genuinely launched
+            # via /start (NULL = created but never started). Existing DBs lack
+            # this column, so add it idempotently (nullable DATETIME, default NULL).
+            "started_at": "DATETIME",
         }
 
         for col_name, col_type in task_new_columns.items():

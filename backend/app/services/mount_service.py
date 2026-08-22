@@ -140,14 +140,17 @@ async def _mount_sshfs(source, mount_point_path: str) -> dict:
     remote_path = source.ssh_remote_path or source.path
     remote_path = remote_path.rstrip("/")
 
+    # Build host-key verification args (StrictHostKeyChecking / known_hosts).
+    from app.core.ssh import resolve_ssh_options, sshfs_host_key_args
+    host_key_args = sshfs_host_key_args(resolve_ssh_options())
+
     # Build sshfs command
     cmd = [
         "sshfs",
         f"{username}@{host}:{remote_path}",
         mount_point_path,
         "-o", f"Port={port}",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
+        *host_key_args,
         "-o", "allow_other",
         "-o", "reconnect",
         "-o", "ServerAliveInterval=15",

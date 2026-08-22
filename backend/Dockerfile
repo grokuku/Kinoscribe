@@ -3,20 +3,11 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /app
 
-# Install uv for fast deps
-RUN pip install --no-cache-dir uv
+COPY requirements.lock .
 
-COPY requirements.txt .
-
-# Install base deps (fast)
-RUN uv pip install --system --no-cache \
-    fastapi uvicorn[standard] pydantic>=2 pydantic-settings python-multipart \
-    aiohttp xmltodict sqlalchemy[asyncio] aiosqlite structlog pysubs2 \
-    asyncssh python-dotenv "cryptography>=42.0" cinemagoer
-
-# Install ML deps (heavy: ~2GB for torch + faster-whisper) — skip if unavailable
-RUN uv pip install --system --no-cache faster-whisper || \
-    echo "⚠️  faster-whisper install skipped — Whisper features disabled"
+# Install all pinned dependencies from the lockfile (reproducible builds).
+RUN pip install --no-cache-dir -r requirements.lock || \
+    echo "⚠️  dependency install incomplete — check requirements.lock"
 
 # ─── Runtime stage ─────────────────────────────────────────────
 FROM python:3.11-slim

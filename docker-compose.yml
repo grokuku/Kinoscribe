@@ -33,9 +33,15 @@ services:
       - DEFAULT_TARGET_LANGUAGE=${TARGET_LANG:-fr}
       - CPS_LIMIT=25
       - SLIDING_WINDOW_SIZE=20
-      - DEBUG=false
-      - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
-      - SSH_KNOWN_HOSTS=${SSH_KNOWN_HOSTS:-none}
+      - DEBUG=${DEBUG:-false}
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required — set a long random string in your environment}
+      - AUTH_ENABLED=${AUTH_ENABLED:-true}
+      - AUTH_USERNAME=${AUTH_USERNAME:-admin}
+      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
+      - AUTH_PASSWORD_HASH=${AUTH_PASSWORD_HASH:-}
+      - AUTH_SESSION_TTL=${AUTH_SESSION_TTL:-604800}
+      - SSH_KNOWN_HOSTS=${SSH_KNOWN_HOSTS:-strict}
+      - NETWORK_ALLOW_PRIVATE=${NETWORK_ALLOW_PRIVATE:-false}
       - MOUNT_ENABLED=${MOUNT_ENABLED:-true}
       - MOUNT_BASE_DIR=${MOUNT_BASE_DIR:-}
     # Required for sshfs/cifs mounts inside the container

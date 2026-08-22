@@ -1,40 +1,40 @@
-fastapi
-uvicorn[standard]
-pydantic>=2
-pydantic-settings
-python-multipart
-aiohttp
-xmltodict
+fastapi==0.141.1
+uvicorn[standard]==0.52.3
+pydantic==2.13.4
+pydantic-settings==2.15.0
+python-multipart==0.0.32
+aiohttp==3.14.3
+xmltodict==1.0.4
 
 # Database
-sqlalchemy[asyncio]
-aiosqlite
+sqlalchemy[asyncio]==2.0.52
+aiosqlite==0.22.1
 
 # Logging
-structlog
+structlog==26.1.0
 
 # Subtitle parsing
-pysubs2
+pysubs2==1.8.1
 
 # SSH/SFTP
-asyncssh
+asyncssh==2.24.0
 
 # Whisper transcription
-faster-whisper
+faster-whisper==1.2.1
 
 # Optional: WhisperX for precise word-level timestamp alignment
 # whisperx  # Uncomment to enable (requires additional dependencies)
 
 # Movie metadata (no API key needed)
-cinemagoer
+cinemagoer==2026.8.20
 
 # Utilities
-python-dotenv
+python-dotenv==1.2.3
 
 # Encryption
-cryptography>=42.0
+cryptography==50.0.0
 
 # Testing
-pytest>=8.0
-pytest-asyncio
-httpx>=0.27
+pytest==9.1.1
+pytest-asyncio==1.4.0
+httpx==0.28.1

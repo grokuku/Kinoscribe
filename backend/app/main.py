@@ -5,10 +5,13 @@ Kinoscribe — FastAPI application entry point.
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.requests import Request
 
 from app.core.config import settings
+from app.core import auth as auth_module
 from app.core.database import init_db
 from app.core.logging import setup_logging, get_logger
 from app.api.films import router as films_router
@@ -16,6 +19,7 @@ from app.api.tasks import router as tasks_router
 from app.api.settings import router as settings_router
 from app.api.libraries import router as libraries_router
 from app.api.events import router as events_router
+from app.api.auth import router as auth_router
 
 logger = get_logger(__name__)
 
@@ -193,8 +197,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """Protect all /api routes except /api/auth/* when auth is enabled.
+
+    Uses the module attribute so tests can monkeypatch `auth.is_auth_enabled`.
+    Covers POST/GET, video-stream, poster, and SSE endpoints automatically.
+    """
+    path = request.url.path
+    if (
+        auth_module.is_auth_enabled()
+        and path.startswith("/api")
+        and not path.startswith("/api/auth")
+    ):
+        try:
+            auth_module.get_current_user(request)
+        except HTTPException as e:
+            return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+    return await call_next(request)
+
+
 # ─── Routes ─────────────────────────────────────────────────────────────────
 
+app.include_router(auth_router, prefix="/api")
 app.include_router(films_router, prefix="/api")
 # events_router (global SSE GET /api/tasks/events) must be registered BEFORE
 # tasks_router so the static route /api/tasks/events is matched before the

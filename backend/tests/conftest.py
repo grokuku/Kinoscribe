@@ -2,6 +2,12 @@
 Shared test fixtures — database, HTTP client, sample data.
 """
 
+import os
+
+# Guarantee a valid SECRET_KEY before the app settings singleton is created
+# (it must not be empty or a known insecure default in non-debug mode).
+os.environ.setdefault("SECRET_KEY", "pytest-secret-key-0123456789abcdefghijklmnopqrstuvwxyz")
+
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
@@ -10,6 +16,18 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sess
 from app.main import app
 from app.core.database import get_session
 from app.models.database import Base, Film, Setting
+
+
+@pytest.fixture(autouse=True)
+def _disable_auth_by_default(monkeypatch):
+    """Disable auth for the existing (non-auth) test suite.
+
+    The middleware reads `app.core.auth.is_auth_enabled()` at request time,
+    so monkeypatching the module function disables enforcement for all tests.
+    Auth-specific tests re-enable it via their own fixture.
+    """
+    from app.core import auth
+    monkeypatch.setattr(auth, "is_auth_enabled", lambda: False)
 
 
 @pytest_asyncio.fixture(scope="function")

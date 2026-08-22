@@ -150,6 +150,28 @@ class SettingsUpdate(BaseModel):
     updates: Dict[str, str] = Field(default_factory=dict)
 
 
+class OpenAIModelsRequest(BaseModel):
+    """Request to fetch available models from an OpenAI-compatible API.
+
+    The api_key is optional: if empty, the stored key is used. It is sent in
+    the POST body (never in the query string) to avoid leaking it into logs.
+    """
+    base_url: str
+    api_key: str = ""
+
+
+# ─── Translation content / install requests ──────────────────────────────
+
+class TranslationContentRequest(BaseModel):
+    """Request to read the content of a translated subtitle file."""
+    path: str
+
+
+class InstallTranslationRequest(BaseModel):
+    """Request to install a translated subtitle file to the film's source dir."""
+    path: str
+
+
 # ─── Libraries & Sources ──────────────────────────────────────────────────────
 
 class LibrarySourceCreate(BaseModel):

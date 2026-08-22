@@ -17,6 +17,15 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+def _assert_safe_llm_destination(base_url: str) -> None:
+    """Re-validate the LLM base URL right before connecting (anti-DNS-rebinding)."""
+    from app.core.net_safety import assert_safe_destination
+    assert_safe_destination(
+        base_url,
+        allow_private=getattr(settings, "network_allow_private", False),
+    )
+
+
 # ─── Message types ──────────────────────────────────────────────────────────
 
 class Message:
@@ -124,6 +133,8 @@ class OpenAIProvider(LLMProvider):
             think: Ignored — kept for interface compatibility with Ollama.
         """
         url = f"{self.base_url}/chat/completions"
+        # Anti-DNS-rebinding: re-validate the destination at connect time.
+        _assert_safe_llm_destination(self.base_url)
         payload: dict = {
             "model": model or self.model,
             "messages": [m.to_dict() for m in messages],
@@ -195,6 +206,8 @@ class OpenAIProvider(LLMProvider):
         Yields content delta tokens as they arrive.
         """
         url = f"{self.base_url}/chat/completions"
+        # Anti-DNS-rebinding: re-validate the destination at connect time.
+        _assert_safe_llm_destination(self.base_url)
         payload = {
             "model": model or self.model,
             "messages": [m.to_dict() for m in messages],

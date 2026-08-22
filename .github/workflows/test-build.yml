@@ -1,6 +1,11 @@
 name: Test Build
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+  # The build+push:test job below stays dispatch-only so images are not
+  # pushed on every push/PR — it runs manually (or via a scheduled trigger).
   workflow_dispatch:
 
 env:
@@ -30,7 +35,9 @@ jobs:
           cd backend
           python -m pytest
 
+  # Only runs on manual workflow_dispatch (does not push on every push/PR).
   test-build:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: test
     permissions:

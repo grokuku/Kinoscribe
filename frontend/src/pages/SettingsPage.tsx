@@ -21,6 +21,11 @@ function _useToasts() {
   return t;
 }
 const toast = { success: (m: string) => _push('success', m), error: (m: string) => _push('error', m), info: (m: string) => _push('info', m) };
+
+// Sensitive keys that are masked by the backend and never echoed back.
+const SENSITIVE_KEYS = new Set(['openai_api_key', 'tmdb_api_key']);
+const SENSITIVE_MASK = '\u2022\u2022\u2022\u2022MASKED';
+
 function _ToastBar() {
   const toasts = _useToasts();
   if (!toasts.length) return null;
@@ -54,7 +59,11 @@ export default function SettingsPage() {
       const data = await api.getSettings();
       setSettings(data);
       const map: Record<string, string> = {};
-      data.forEach((s) => { map[s.key] = s.value; });
+      data.forEach((s) => {
+        // Masked sensitive values must not be sent back — clear the field so
+        // an empty value tells the backend to keep the stored secret.
+        map[s.key] = SENSITIVE_KEYS.has(s.key) && s.value === SENSITIVE_MASK ? '' : s.value;
+      });
       setForm(map);
       if (map.openai_base_url) fetchOpenAIModels(map.openai_base_url, map.openai_api_key);
     } catch (e: any) {

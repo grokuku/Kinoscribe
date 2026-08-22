@@ -243,9 +243,18 @@ async def all_scan_progress():
 @router.post("/test-ssh")
 async def test_ssh(data: dict):
     """Test SSH connection. Body: { host, port, username, auth_type, private_key_path, password, remote_path? }"""
+    from app.core.config import settings as app_settings
+    from app.core.net_safety import assert_safe_destination
     from app.services.scanner_service import test_ssh_connection
+
+    host = data.get("host", "")
+    try:
+        assert_safe_destination(host, allow_private=getattr(app_settings, "network_allow_private", False))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
     result = await test_ssh_connection(
-        host=data.get("host", ""), port=data.get("port", 22),
+        host=host, port=data.get("port", 22),
         username=data.get("username", "root"), password=data.get("password"),
         private_key_path=data.get("private_key_path"), remote_path=data.get("remote_path"),
     )

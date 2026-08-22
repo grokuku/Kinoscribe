@@ -273,30 +273,11 @@ class SSHFilesystem(FilesystemProvider):
     async def connect(self):
         """Establish SSH connection and open SFTP session."""
         import asyncssh
-        from app.core.config import settings
+        from app.core.ssh import asyncssh_known_hosts, resolve_ssh_options
 
-        # Resolve known_hosts policy
-        known_hosts_policy = None  # default: accept all
-        kh_setting = settings.ssh_known_hosts.strip().lower()
-        if kh_setting == "auto":
-            # Use the system's known_hosts file
-            import os
-            default_kh = os.path.expanduser("~/.ssh/known_hosts")
-            if os.path.isfile(default_kh):
-                known_hosts_policy = asyncssh.import_known_hosts(default_kh)
-                logger.info("Using system known_hosts", path=default_kh)
-            else:
-                logger.warning("No ~/.ssh/known_hosts found, accepting all host keys")
-                known_hosts_policy = None
-        elif kh_setting and kh_setting not in ("none", ""):
-            # Assume it's a file path
-            import os
-            if os.path.isfile(kh_setting):
-                known_hosts_policy = asyncssh.import_known_hosts(kh_setting)
-                logger.info("Using custom known_hosts", path=kh_setting)
-            else:
-                logger.warning("known_hosts file not found, accepting all keys", path=kh_setting)
-                known_hosts_policy = None
+        # Resolve known_hosts policy (strict/auto/none/path).
+        options = resolve_ssh_options()
+        known_hosts_policy = asyncssh_known_hosts(options)
 
         kwargs = {
             'host': self.host,

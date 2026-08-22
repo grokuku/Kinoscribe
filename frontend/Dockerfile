@@ -3,8 +3,10 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --frozen-lockfile 2>/dev/null || npm install
+# Strict reproducible install from the committed lockfile.
+# No fallback npm install: a mismatched/absent lock fails the build.
+COPY package.json package-lock.json ./
+RUN npm ci --frozen-lockfile
 
 COPY . .
 RUN npm run build

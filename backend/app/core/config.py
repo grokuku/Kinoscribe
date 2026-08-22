@@ -3,8 +3,19 @@ Application configuration loaded from environment / .env file.
 Uses pydantic-settings for validation and type coercion.
 """
 
+import logging
+import secrets
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
-from pydantic import Field
+
+logger = logging.getLogger(__name__)
+
+# Known insecure SECRET_KEY values that must never be used outside debug mode.
+_KNOWN_INSECURE_SECRETS = {
+    "change-me-in-production-use-a-long-random-string",
+    "change-me-in-production",
+}
 
 
 class Settings(BaseSettings):
@@ -13,9 +24,23 @@ class Settings(BaseSettings):
     debug: bool = False
 
     # ─── Security ─────────────────────────────────────
-    secret_key: str = "change-me-in-production-use-a-long-random-string"
-    # SSH host key verification: 'none' (accept all), 'auto' (use ~/.ssh/known_hosts), or path to known_hosts file
-    ssh_known_hosts: str = "none"
+    # Empty by default → a random key is generated and logged at startup.
+    # A strong key must be provided in production.
+    secret_key: str = ""
+    # SSH host key verification: 'strict' (default, verify), 'auto' (use known_hosts if present else accept-all), 'none' (accept all), or path to a known_hosts file
+    ssh_known_hosts: str = "strict"
+
+    # Allow outbound network requests to private / internal destinations
+    # (RFC1918, loopback, link-local, CGNAT, …). Defaults to False (SSRF-safe).
+    # Enable only if you deliberately talk to internal LLM / metadata servers.
+    network_allow_private: bool = False
+
+    # ─── Authentication (session cookie) ──────────────
+    auth_enabled: bool = True
+    auth_username: str = "admin"
+    auth_password: str = ""
+    auth_password_hash: str = ""  # sha256 hex of password (optional, takes precedence)
+    auth_session_ttl: int = 604800  # seconds — 7 days by default
 
     # ─── Database ──────────────────────────────────────
     database_url: str = "sqlite+aiosqlite:///./data/subtitle_translator.db"
@@ -47,6 +72,35 @@ class Settings(BaseSettings):
         "env_file_encoding": "utf-8",
         "extra": "ignore",
     }
+
+    @model_validator(mode="after")
+    def _validate_secret_key(self) -> "Settings":
+        """Ensure a strong SECRET_KEY is used.
+
+        - Empty → generate a random one and warn (sessions lost on restart).
+        - Known insecure default → refuse to boot in production (debug off).
+        - Known insecure default + debug → allow with a warning.
+        """
+        if not self.secret_key:
+            self.secret_key = secrets.token_urlsafe(48)
+            logger.warning(
+                "SECRET_KEY not set — generated a random one. "
+                "Sessions will be invalidated on restart. "
+                "Set SECRET_KEY to a long random string in production."
+            )
+        elif self.secret_key in _KNOWN_INSECURE_SECRETS:
+            if self.debug:
+                logger.warning(
+                    "SECRET_KEY is a known insecure default (debug mode enabled). "
+                    "Do NOT use this in production."
+                )
+            else:
+                raise ValueError(
+                    "SECRET_KEY is set to a known insecure default. "
+                    "Provide a strong random SECRET_KEY (e.g. `python -c \"import secrets; "
+                    "print(secrets.token_urlsafe(48))\"`)."
+                )
+        return self
 
 
 # Singleton — import this everywhere

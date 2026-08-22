@@ -4,7 +4,7 @@ Film-related API routes: CRUD + metadata.
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Body
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 import asyncio
 from sqlalchemy import select
@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
 from app.core.logging import get_logger
 from app.models.database import Film, Character
-from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut
+from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut, TranslationContentRequest, InstallTranslationRequest
+from app.core.fs_safety import ensure_within
 
 import os
 import mimetypes
@@ -1096,20 +1097,30 @@ async def clean_work_files(
 @router.post("/{film_id}/translations/content")
 async def read_translation_content(
     film_id: str,
-    body: dict = Body(...),
+    body: TranslationContentRequest,
     session: AsyncSession = Depends(get_session),
 ):
     """
     Read and parse the content of a translated subtitle file by its path.
     Returns the same structured format as GET /api/tasks/{task_id}/content.
+    Only files inside the film's output or work directory are allowed.
     """
     film = await session.get(Film, film_id)
     if not film:
         raise HTTPException(404, "Film not found")
 
-    file_path = body.get("path", "")
-    if not file_path or not os.path.isfile(file_path):
-        raise HTTPException(400, f"File not found: {file_path}")
+    from app.services.workdir import output_dir as get_output_dir, work_dir as get_work_dir
+    roots = [get_output_dir(film_id), get_work_dir(film_id)]
+
+    file_path = None
+    for root in roots:
+        try:
+            file_path = ensure_within(root, body.path)
+            break
+        except ValueError:
+            continue
+    if file_path is None:
+        raise HTTPException(400, f"File not found or outside allowed directory: {body.path}")
 
     from app.services.subtitle_service import SubtitleService
     svc = SubtitleService()
@@ -1185,7 +1196,7 @@ async def list_translations(
 @router.post("/{film_id}/translations/install")
 async def install_translation(
     film_id: str,
-    body: dict = Body(...),
+    body: InstallTranslationRequest,
     session: AsyncSession = Depends(get_session),
 ):
     """
@@ -1193,14 +1204,21 @@ async def install_translation(
     with the standard naming convention: Movie.Name.fre.srt (3-letter ISO code).
 
     Body: { "path": "/app/data/output/abc/The.Matrix.fr.2026-05-06_14-30.srt" }
+    Only files inside the film's output directory may be installed.
     """
     film = await session.get(Film, film_id)
     if not film:
         raise HTTPException(404, "Film not found")
 
-    src_path = body.get("path", "")
-    if not src_path or not os.path.isfile(src_path):
-        raise HTTPException(400, f"Translation file not found: {src_path}")
+    from app.services.workdir import output_dir as get_output_dir
+    root = get_output_dir(film_id)
+    try:
+        src_path = ensure_within(root, body.path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    if not src_path.lower().endswith(".srt"):
+        raise HTTPException(400, "Only .srt files can be installed")
 
     # Determine the film's source directory (mounted, local, or SSH)
     from app.services.install_service import find_film_source_dir

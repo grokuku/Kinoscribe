@@ -123,9 +123,17 @@ DEFAULTS: List[dict] = [
     # ── SSH ───────────────────────────────────────
     {
         "key": "ssh_known_hosts",
-        "default": "none",
-        "description": "V\u00e9rification des cl\u00e9s SSH : 'none' (accepter tout), 'auto' (utiliser ~/.ssh/known_hosts), ou chemin vers un fichier known_hosts",
+        "default": "strict",
+        "description": "V\u00e9rification des cl\u00e9s SSH : 'strict' (d\u00e9faut, v\u00e9rifie ~/.ssh/known_hosts), 'auto' (utilise known_hosts si pr\u00e9sent sinon accepte tout), 'none' (accepter tout), ou chemin vers un fichier known_hosts",
         "input_type": "text",
+        "category": "security",
+    },
+    {
+        "key": "network_allow_private",
+        "default": "false",
+        "description": "Autoriser les connexions r\u00e9seau sortantes vers des adresses priv\u00e9es (RFC1918, loopback, link-local) : true/false",
+        "input_type": "select",
+        "options": "false,true",
         "category": "security",
     },
     # ── Whisper ───────────────────────────────────
@@ -158,6 +166,11 @@ DEFAULTS: List[dict] = [
 
 class SettingsService:
     """Read / write application settings from the database."""
+
+    # ─── Sensitive keys ──────────────────────────────────
+    # These are masked in GET responses and never overwritten by a masked/empty value.
+    _SENSITIVE_KEYS = {"openai_api_key", "tmdb_api_key"}
+    SENSITIVE_MASK = "\u2022\u2022\u2022\u2022MASKED"
 
     # ─── Deprecated keys to remove on startup ─────────────
     _DEPRECATED_KEYS = [
@@ -222,6 +235,29 @@ class SettingsService:
     async def get_all(self, session: AsyncSession) -> List[Setting]:
         result = await session.execute(select(Setting).order_by(Setting.category, Setting.key))
         return list(result.scalars().all())
+
+    async def get_all_masked(self, session: AsyncSession) -> List[Setting]:
+        """Like get_all but masks sensitive key values (if non-empty).
+
+        Returns in-memory copies so the stored DB values are not mutated.
+        """
+        rows = await self.get_all(session)
+        masked = []
+        for row in rows:
+            value = row.value
+            if row.key in self._SENSITIVE_KEYS and value:
+                value = self.SENSITIVE_MASK
+            masked.append(
+                Setting(
+                    key=row.key,
+                    value=value,
+                    description=row.description,
+                    input_type=row.input_type,
+                    options=row.options,
+                    category=row.category,
+                )
+            )
+        return masked
 
     async def get(self, session: AsyncSession, key: str) -> str:
         s = await session.get(Setting, key)
@@ -299,19 +335,28 @@ class SettingsService:
             s = await session.get(Setting, key)
             if s:
                 try:
+                    # Never overwrite a stored sensitive value with an empty/masked value.
+                    if key in self._SENSITIVE_KEYS and value in (
+                        "", self.SENSITIVE_MASK, "********",
+                    ):
+                        continue
                     s.value = self._validate_value(key, value)
                 except ValueError as e:
                     errors.append(str(e))
         if errors:
             raise ValueError("; ".join(errors))
         await session.commit()
-        return await self.get_all(session)
+        return await self.get_all_masked(session)
 
     async def test_openai_connection(self, base_url: Optional[str] = None, api_key: Optional[str] = None) -> dict:
         """Test connectivity to an OpenAI-compatible API by listing models."""
         import aiohttp
 
         url = (base_url or await self.get_async("openai_base_url")).rstrip("/")
+        # An empty or masked api_key means "use the stored key" — never send a
+        # masked/empty placeholder as a real credential.
+        if not api_key or api_key == self.SENSITIVE_MASK:
+            api_key = None
         key = api_key or await self.get_async("openai_api_key") or ""
 
         models_url = f"{url}/models"

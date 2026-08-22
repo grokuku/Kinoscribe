@@ -23,6 +23,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 import type { Film, FilmCreate } from '../types';
 
 export const api = {
+  // Auth
+  me: () => request<{ authenticated: boolean; username?: string | null }>('/auth/me'),
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; username?: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+
   // Films
   listFilms: () => request<Film[]>('/films/'),
   getFilm: (id: string) => request<Film>(`/films/${id}`),
@@ -135,7 +144,8 @@ export const api = {
   testOpenAI: () => request<{ ok: boolean; models?: string[]; error?: string }>('/settings/test-openai', { method: 'POST' }),
   fetchOpenAIModels: (baseUrl: string, apiKey?: string) =>
     request<{ ok: boolean; models: string[]; error?: string }>(
-      `/settings/openai-models?base_url=${encodeURIComponent(baseUrl)}${apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : ''}`
+      '/settings/openai-models',
+      { method: 'POST', body: JSON.stringify({ base_url: baseUrl, api_key: apiKey || '' }) }
     ),
 };
 

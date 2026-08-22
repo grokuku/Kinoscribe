@@ -20,6 +20,16 @@ from app.services.workdir import output_dir
 logger = get_logger(__name__)
 
 
+def _path_is_under(child: str, parent: str) -> bool:
+    """Return True if `child` is `parent` itself or lives directly under it,
+    respecting segment boundaries (so /media does not match /media2/...)."""
+    child = child.rstrip("/")
+    parent = parent.rstrip("/")
+    if not parent:
+        return True
+    return child == parent or child.startswith(parent + os.sep)
+
+
 async def _get_filesystem_for_film(
     film: Film,
     session: AsyncSession,
@@ -60,23 +70,39 @@ async def _get_filesystem_for_film(
             if normalized_film_path.startswith(mount_path) and os.path.isdir(normalized_film_path):
                 return None, normalized_film_path
             # Translate remote path to mount path (film scanned before mount was available)
-            if source_path and film.path and film.path.rstrip("/").startswith(source_path):
+            if source_path and film.path and _path_is_under(film.path, source_path):
                 local_path = film.path.rstrip("/").replace(source_path, mount_path.rstrip("/"), 1)
                 if os.path.isdir(local_path):
                     return None, local_path
 
         if source.source_type == "local":
-            if film.path and film.path.startswith(source_path):
+            if film.path and _path_is_under(film.path, source_path):
                 return None, film.path
         elif source.source_type == "ssh":
+            # Only target this SSH source if the film actually lives under its
+            # remote root. Otherwise, with multiple SSH sources, we'd connect to
+            # the wrong server (or an unrelated one) and try to install there.
+            if not (source_path and film.path and _path_is_under(film.path, source_path)):
+                continue
+            from app.core.runtime_settings import get_ssh_known_hosts
+            kh_mode = await get_ssh_known_hosts(session=session)
             fs = SSHFilesystem(
                 host=source.ssh_host,
                 port=source.ssh_port or 22,
                 username=source.ssh_username or "root",
                 password=decrypt(source.ssh_password) if source.ssh_auth_type == "password" else None,
                 private_key_path=source.ssh_private_key_path if source.ssh_auth_type == "key" else None,
+                known_hosts_mode=kh_mode,
             )
-            await fs.connect()
+            try:
+                await fs.connect()
+            except ValueError as e:
+                # Strict mode without known_hosts (or bad path) → clean 400 upstream.
+                raise ValueError(
+                    f"SSH host-key verification failed (known_hosts manquant en mode strict): {e}"
+                ) from e
+            except Exception as e:
+                raise RuntimeError(f"SSH connection failed: {e}") from e
             return fs, source  # type: ignore
 
     return None, film.path

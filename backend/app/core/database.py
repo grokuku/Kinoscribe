@@ -3,6 +3,7 @@ Async SQLAlchemy session factory + init helper.
 """
 
 import os
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from app.core.config import settings
 from app.models.database import Base
@@ -13,11 +14,37 @@ _db_dir = os.path.dirname(_db_path)
 if _db_dir:
     os.makedirs(_db_dir, exist_ok=True)
 
+_is_sqlite = settings.database_url.startswith("sqlite")
+
 engine = create_async_engine(
     settings.database_url,
     echo=settings.debug,
     future=True,
+    # For SQLite, aiosqlite forwards `timeout` to sqlite3.connect as the
+    # busy timeout (seconds) — mitigates "database is locked" under concurrency.
+    connect_args={"timeout": 10} if _is_sqlite else {},
 )
+
+
+async def _configure_sqlite() -> None:
+    """Enable WAL + busy_timeout for the SQLite engine.
+
+    Run once at startup on a dedicated connection. WAL allows concurrent readers
+    alongside a writer, and busy_timeout makes writers wait instead of immediately
+    raising SQLITE_BUSY. ``synchronous=NORMAL`` is the recommended WAL pairing for
+    the durability vs. performance trade-off.
+
+    Done here (not on every connect) so that per-connection PRAGMA execution does
+    not spawn aiosqlite worker threads that linger past the event loop in tests.
+    """
+    if not _is_sqlite:
+        return
+    async with engine.connect() as conn:
+        await conn.execute(text("PRAGMA journal_mode=WAL"))
+        await conn.execute(text("PRAGMA busy_timeout=10000"))
+        await conn.execute(text("PRAGMA synchronous=NORMAL"))
+        await conn.close()
+
 
 async_session = async_sessionmaker(
     bind=engine,
@@ -28,6 +55,9 @@ async_session = async_sessionmaker(
 
 async def init_db() -> None:
     """Create all tables (idempotent for SQLite) + run any pending migrations."""
+    # Configure SQLite pragmas (WAL/busy_timeout) before creating tables.
+    await _configure_sqlite()
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

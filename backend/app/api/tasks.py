@@ -4,11 +4,15 @@ Translation task routes: start, monitor, download.
 
 import os
 import asyncio
-from typing import List, Optional
+from typing import List, Optional, Union
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body, Request
 from fastapi.responses import StreamingResponse
+# Base class of fastapi.UploadFile: with a Union[UploadFile, str] parameter,
+# pydantic instantiates the STARLETTE UploadFile, so isinstance checks must
+# target the base to recognize real file parts.
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,10 +32,15 @@ from app.services.settings_service import settings_service
 logger = get_logger(__name__)
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
+# Hard cap on uploaded subtitle size. Subtitles are small text files; anything
+# beyond this is almost certainly abuse or a mistake, and reading it fully into
+# memory would let a single request exhaust the process.
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
-def _build_services_from_settings(base_url: str, api_key: str, model: str, cps_limit: int):
+
+def _build_services_from_settings(base_url: str, api_key: str, model: str, cps_limit: int, allow_private=None):
     """Create service instances using runtime settings from DB."""
-    llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=model)
+    llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=model, allow_private=allow_private)
     sub_svc = SubtitleService(cps_limit=cps_limit)
     ctx = ContextService(llm)
     tx = TranslationService(llm, ctx, sub_svc)
@@ -43,12 +52,18 @@ def _build_services_from_settings(base_url: str, api_key: str, model: str, cps_l
 @router.post("/{film_id}/upload", response_model=TaskOut, status_code=201)
 async def upload_subtitle_and_start(
     film_id: str,
-    file: UploadFile = File(...),
+    # Union[UploadFile, str]: a multipart part WITHOUT a (non-empty) filename
+    # attribute is parsed by Starlette as a plain text field, not an UploadFile,
+    # so the strict UploadFile-only signature answered 422 before the
+    # "missing filename → subtitle.srt" fallback could ever apply. A bare
+    # string part is treated as the file content with the fallback name.
+    file: Union[UploadFile, str] = File(...),
     session: AsyncSession = Depends(get_session),
 ):
     """
     Upload a subtitle file for a film and automatically create a translation task.
     Source language is auto-detected from the filename (e.g. film.en.srt → en).
+    A missing client filename falls back to "subtitle.srt".
     """
     from app.services.scanner_service import parse_subtitle_filename
 
@@ -57,18 +72,90 @@ async def upload_subtitle_and_start(
         raise HTTPException(404, "Film not found")
 
     # Save uploaded file to work dir
+    # CRIT-SEC: `file.filename` is client-controlled and must never be joined
+    # onto a server directory as-is ("../../etc/cron.d/x" or "/abs/path" would
+    # write arbitrary files). Sanitize to a plain basename and confine the
+    # target inside the film's uploads dir; reject anything suspicious.
+    # The sanitized original name is kept on disk because the workflow depends
+    # on it: language auto-detection, output naming and the pipeline re-copy
+    # step all use this exact name.
+    from app.core.fs_safety import safe_upload_path, sanitize_upload_filename
     from app.services.workdir import uploads_dir
+
+    try:
+        if isinstance(file, StarletteUploadFile):
+            filename = sanitize_upload_filename(file.filename)
+        else:
+            # Text-field part: no client-supplied name at all → fallback.
+            filename = sanitize_upload_filename(None)
+    except ValueError:
+        logger.warning("Rejected subtitle upload: unsafe client filename",
+                       film_id=film_id, filename=getattr(file, "filename", None))
+        raise HTTPException(400, "Invalid subtitle filename")
+
     upload_path = uploads_dir(film_id)
-    file_path = os.path.join(upload_path, file.filename or "subtitle.srt")
+    # Defense in depth: the resolved (realpath/symlink-aware) target must stay
+    # strictly inside the uploads dir. VALIDATION ONLY — the absolute path it
+    # returns is deliberately NOT persisted (see below).
+    try:
+        safe_upload_path(upload_path, filename)
+    except ValueError:
+        logger.warning("Rejected subtitle upload: filename escapes uploads dir",
+                       film_id=film_id, filename=filename)
+        raise HTTPException(400, "Invalid subtitle filename")
 
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
+    # REGRESSION GUARD: persist the CWD-relative join (data/work/{id}/uploads/…),
+    # exactly like every other producer via workdir.py. safe_upload_path returns
+    # an absolute realpath which must never leak into task.source_path — the rest
+    # of the app (translate-existing copy step, workflows) compares and copies
+    # using relative workdir paths; mixing both spellings made translate-existing
+    # copy a file onto itself (shutil SameFileError → 500).
+    file_path = os.path.join(upload_path, filename)
 
-    # Auto-detect source language from filename
-    filename = file.filename or "subtitle.srt"
+    # Bounded read: cap memory instead of buffering an arbitrary body.
+    if isinstance(file, StarletteUploadFile):
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+    else:
+        content = file.encode("utf-8", errors="replace")
+    if len(content) > MAX_UPLOAD_BYTES:
+        logger.warning("Rejected subtitle upload: too large",
+                       film_id=film_id, filename=filename, size=len(content))
+        raise HTTPException(413,
+                            f"Subtitle file too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+
+    # Atomic write: write to '<target>.tmp' then os.replace() so readers never
+    # observe a half-written file. O_NOFOLLOW on the temp file plus an explicit
+    # O_NOFOLLOW probe of the target refuses to publish over a symlink planted
+    # at the target path (ELOOP → 400); os.replace() swaps the directory entry
+    # atomically and can never write *through* a symlink.
+    tmp_path = file_path + ".tmp"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow)
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        try:
+            probe_fd = os.open(file_path, os.O_RDONLY | nofollow)
+            os.close(probe_fd)
+        except FileNotFoundError:
+            pass  # fresh target, nothing planted there
+        os.replace(tmp_path, file_path)
+    except OSError as e:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        logger.warning("Could not save uploaded subtitle",
+                       film_id=film_id, path=file_path, error=str(e))
+        raise HTTPException(400, "Could not save uploaded file")
+
+    # Auto-detect source language from filename (sanitized original name)
     sub_info = parse_subtitle_filename(filename)
-    source_language = sub_info.get("language") or "en"
+    # "und" is what parse_subtitle_filename reports for a subtitle name carrying
+    # NO language tag: treat it as absence of detection, otherwise it silently
+    # overwrites the film's source language with the pseudo-language "und".
+    lang = sub_info.get("language")
+    source_language = lang if lang not in (None, "", "und") else "en"
     is_sdh = sub_info.get("is_sdh", False)
 
     logger.info("Subtitle uploaded", film_id=film_id, filename=filename,
@@ -79,7 +166,8 @@ async def upload_subtitle_and_start(
     if fmt not in ("srt", "vtt", "ass", "ssa"):
         fmt = "srt"
 
-    # Override film source language if we detected a specific one
+    # Override film source language if we detected a specific one.
+    # (source_language is guaranteed non-"und" here — see normalization above.)
     if film.source_language == "en" and source_language != "en":
         film.source_language = source_language
 
@@ -128,38 +216,58 @@ async def translate_existing_subtitle(
         if not subtitle_path:
             raise HTTPException(400, "subtitle_path is required")
 
-        # ── Path traversal protection ────────────────────────────────
-        from app.services.workdir import WORK_BASE, OUTPUT_BASE
-
-        allowed_dirs = [
-            os.path.abspath(WORK_BASE),
-            os.path.abspath(OUTPUT_BASE),
-            os.path.abspath(os.path.join("data", "uploads")),  # legacy compat
-        ]
-        if film.path and os.path.isdir(film.path):
-            allowed_dirs.append(os.path.abspath(film.path))
-        abs_path = os.path.abspath(subtitle_path)
-        logger.info("translate-existing: path check", abs_path=abs_path, allowed_dirs=allowed_dirs)
-        if not any(abs_path.startswith(d + os.sep) or abs_path == d for d in allowed_dirs):
-            logger.warning("translate-existing: path traversal blocked", abs_path=abs_path)
-            raise HTTPException(403, "Access denied: file path is outside allowed directories")
-
         if not os.path.isfile(subtitle_path):
             raise HTTPException(400, f"Subtitle file not found: {subtitle_path}")
+
+        # ── Path traversal protection ────────────────────────────────
+        # ensure_within resolves symlinks on BOTH sides (realpath), so it also
+        # catches symlink indirection that a plain abspath().startswith()
+        # prefix check silently accepts. Roots mirror the legacy allow-list.
+        from app.core.fs_safety import ensure_within
+        from app.services.workdir import WORK_BASE, OUTPUT_BASE, uploads_dir
+
+        allowed_roots = [
+            WORK_BASE,                        # data/work/** (uploads, subs, whisper…)
+            OUTPUT_BASE,                      # data/output/**
+            os.path.join("data", "uploads"),  # legacy compat
+        ]
+        if film.path and os.path.isdir(film.path):
+            allowed_roots.append(film.path)
+
+        resolved = None
+        for root in allowed_roots:
+            try:
+                resolved = ensure_within(root, subtitle_path)
+                break
+            except ValueError:
+                continue
+        if resolved is None:
+            logger.warning("translate-existing: path traversal blocked",
+                           subtitle_path=subtitle_path, allowed_roots=allowed_roots)
+            raise HTTPException(400, "Access denied: file path is outside allowed directories")
+        subtitle_path = resolved
+        logger.info("translate-existing: path check ok", resolved=resolved)
 
         # Auto-detect source language
         filename = os.path.basename(subtitle_path)
         sub_info = parse_subtitle_filename(filename)
-        source_language = data.get("source_language") or sub_info.get("language") or "en"
+        # "und" = no language tag in the filename → treat as undetected (same
+        # rule as the upload route): a bare "movie.srt" must not become "und".
+        requested_lang = data.get("source_language")
+        detected_lang = sub_info.get("language")
+        lang = requested_lang if requested_lang not in (None, "", "und") else (detected_lang or "")
+        source_language = lang if lang not in (None, "", "und") else "en"
 
-        # Copy to work dir uploads/ for consistency
-        from app.services.workdir import uploads_dir
+        # Copy to work dir uploads/ for consistency. Compare RESOLVED locations,
+        # not raw strings: subtitle_path (realpath'd by ensure_within) and the
+        # relative dest_path can denote the same file — copy2 onto itself would
+        # raise SameFileError → 500.
+        import shutil
         upload_dir = uploads_dir(film_id)
         dest_path = os.path.join(upload_dir, filename)
-        if dest_path != subtitle_path:
-            import shutil
+        if os.path.realpath(subtitle_path) != os.path.realpath(dest_path):
             shutil.copy2(subtitle_path, dest_path)
-            subtitle_path = dest_path
+        subtitle_path = dest_path
 
         fmt = os.path.splitext(filename)[1].lstrip(".").lower()
         if fmt not in ("srt", "vtt", "ass", "ssa"):
@@ -207,6 +315,10 @@ async def start_translation(
 
     if task.status not in ("pending", "failed"):
         raise HTTPException(409, f"Task is already {task.status}")
+
+    # Mark the task as genuinely launched (used to avoid auto-recovering
+    # uploads the user never started). Kept even across retries of a failed task.
+    task.started_at = datetime.now(timezone.utc)
 
     # Dispatch based on task type
     if task.task_type == "sync":
@@ -641,7 +753,9 @@ async def _run_translation_workflow(task_id: str):
         refine_model = refine_model_raw.strip() if refine_model_raw and refine_model_raw.strip() else None
 
         # Build services with runtime settings
-        llm, ctx, tx, sub_svc = _build_services_from_settings(base_url, api_key, model, cps_limit)
+        from app.core.runtime_settings import get_network_allow_private
+        allow_private = await get_network_allow_private(session=session)
+        llm, ctx, tx, sub_svc = _build_services_from_settings(base_url, api_key, model, cps_limit, allow_private=allow_private)
 
         task = await session.get(TranslationTask, task_id)
         if not task:
@@ -793,7 +907,7 @@ async def _run_translation_workflow(task_id: str):
                     model=refine_model,
                     think=False,
                 )
-                refine_llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model)
+                refine_llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model, allow_private=allow_private)
                 refine_ctx = ContextService(refine_llm)
                 refine_tx = TranslationService(refine_llm, refine_ctx, sub_svc)
                 translated_lines = await refine_tx.refine_translation(
@@ -875,7 +989,9 @@ async def _run_improve_workflow(task_id: str):
         # Use refine model for improvement pass
         refine_model = refine_model_raw.strip() if refine_model_raw and refine_model_raw.strip() else model
 
-        llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model)
+        from app.core.runtime_settings import get_network_allow_private
+        allow_private = await get_network_allow_private(session=session)
+        llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model, allow_private=allow_private)
         ctx = ContextService(llm)
         sub_svc = SubtitleService(cps_limit=cps_limit)
         tx = TranslationService(llm, ctx, sub_svc)
@@ -1059,7 +1175,9 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
         auto_clean_sdh = await settings_service.get_bool(session, "auto_clean_sdh")
         refine_model = (refine_model_raw or "").strip() or None
 
-        llm, ctx, tx, sub_svc = _build_services_from_settings(base_url, api_key, model, cps_limit)
+        from app.core.runtime_settings import get_network_allow_private
+        allow_private = await get_network_allow_private(session=session)
+        llm, ctx, tx, sub_svc = _build_services_from_settings(base_url, api_key, model, cps_limit, allow_private=allow_private)
 
         task = await session.get(TranslationTask, task_id)
         if not task:
@@ -1251,7 +1369,7 @@ async def _run_pipeline_workflow(task_id: str, steps: dict = None):
                 if refine_model:
                     task.status = TaskStatusEnum.refining
                     await session.commit()
-                    refine_llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model)
+                    refine_llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=refine_model, allow_private=allow_private)
                     refine_ctx = ContextService(refine_llm)
                     refine_tx = TranslationService(refine_llm, refine_ctx, sub_svc)
                     translated_lines = await refine_tx.refine_translation(

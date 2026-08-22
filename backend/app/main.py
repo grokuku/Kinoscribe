@@ -71,6 +71,20 @@ async def lifespan(app: FastAPI):
             await session.commit()
             logger.info("Recovered stale tasks/sources", count=recovered)
 
+    # ── Refuse to boot with undecryptable secrets if SECRET_KEY is not persistent ──
+    # If encrypted secrets (e.g. SSH passwords) already exist in the DB but
+    # SECRET_KEY was auto-generated at boot (not set persistently), the derived
+    # Fernet key changes every restart and those values become undecryptable.
+    from app.core.crypto import ensure_fernet_persistent
+    async with async_session() as session:
+        from sqlalchemy import select as sa_select
+        enc_result = await session.execute(
+            sa_select(LibrarySource).where(
+                LibrarySource.ssh_password.like("enc:%")
+            )
+        )
+        ensure_fernet_persistent(enc_result.scalars().first() is not None)
+
     # ── Migrate cleartext SSH passwords to encrypted ────────────────────
     from app.core.crypto import is_encrypted, encrypt
     async with async_session() as session:

@@ -33,6 +33,25 @@ def test_events_route_is_get_stream():
     assert "get" in methods
 
 
+def test_events_route_has_event_stream_method():
+    """GET /api/tasks/events must advertise text/event-stream in its OpenAPI 200 response.
+
+    Restored test (it had been deleted instead of fixed). Root cause of the
+    original failure — fixed in CODE, not by relaxing the assertion: the
+    endpoint returned StreamingResponse(media_type="text/event-stream"), but
+    FastAPI derives the documented 200 content type from the route's DECLARED
+    response_class, which defaulted to JSONResponse. The schema therefore
+    advertised "application/json" for an SSE stream. app/api/events.py now
+    declares response_class=EventStreamResponse whose class-level media_type
+    is "text/event-stream", so the contract matches reality.
+    """
+    op = app.openapi()["paths"]["/api/tasks/events"]["get"]
+    content = op["responses"]["200"].get("content", {})
+    assert "text/event-stream" in content, (
+        f"SSE route must document text/event-stream, got {sorted(content)}"
+    )
+
+
 def _fake_generator(request, limit=50):
     """Immediate SSE generator so the request doesn't stream forever."""
     yield "data: {}\n\n"

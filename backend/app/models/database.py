@@ -173,6 +173,10 @@ class TranslationTask(Base):
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+    # When the task was actually launched via /start (NULL = created but never
+    # started). Used to distinguish "created" tasks from "really launched" ones
+    # at boot, so auto-recovery never starts a task the user never launched.
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     # Live progress tracking (draft SRT for incremental feed)
     draft_path: Mapped[Optional[str]] = mapped_column(String, nullable=True)

@@ -72,7 +72,12 @@ async def ensure_mounted(source, session=None) -> dict:
 
     # Mount needed
     logger.info("Auto-mounting source", source_id=source.id, type=source.source_type)
-    result = await mount_source(source)
+    # Resolve ssh_known_hosts from the DB (source of truth) when a session is
+    # available, else fall back to env. Thread it down so sshfs host-key checks
+    # honour the UI toggle at runtime.
+    from app.core.runtime_settings import get_ssh_known_hosts
+    kh_mode = await get_ssh_known_hosts(session=session)
+    result = await mount_source(source, ssh_known_hosts_mode=kh_mode)
 
     # Update DB if session provided
     if session:
@@ -91,10 +96,15 @@ async def ensure_mounted(source, session=None) -> dict:
 
 # ─── Mount management ─────────────────────────────────────────────────────
 
-async def mount_source(source) -> dict:
+async def mount_source(source, ssh_known_hosts_mode=None) -> dict:
     """
     Mount a library source to a local path.
     Supports SSH (sshfs) and SMB/CIFS.
+
+    Args:
+        ssh_known_hosts_mode: optional explicit `ssh_known_hosts` value
+            (resolved from the DB by an async caller). When omitted, the env
+            value is used by ``resolve_ssh_options``.
 
     Returns dict with: mounted (bool), mount_point (str), error (str|None)
     """
@@ -104,14 +114,14 @@ async def mount_source(source) -> dict:
         return {"mounted": True, "mount_point": source.path, "error": None}
 
     if source.source_type == "ssh":
-        return await _mount_sshfs(source, mp)
+        return await _mount_sshfs(source, mp, ssh_known_hosts_mode=ssh_known_hosts_mode)
     elif source.source_type in ("smb", "cifs"):
         return await _mount_cifs(source, mp)
     else:
         return {"mounted": False, "mount_point": None, "error": f"Unsupported source type: {source.source_type}"}
 
 
-async def _mount_sshfs(source, mount_point_path: str) -> dict:
+async def _mount_sshfs(source, mount_point_path: str, ssh_known_hosts_mode=None) -> dict:
     """Mount an SSH source using sshfs."""
     if not shutil.which("sshfs"):
         return {"mounted": False, "mount_point": None, "error": "sshfs is not installed in the container"}
@@ -141,8 +151,14 @@ async def _mount_sshfs(source, mount_point_path: str) -> dict:
     remote_path = remote_path.rstrip("/")
 
     # Build host-key verification args (StrictHostKeyChecking / known_hosts).
+    # A missing known_hosts file in strict mode raises ValueError here; we must
+    # surface it as a clean "mounted=False" result, NOT a 500 crash.
     from app.core.ssh import resolve_ssh_options, sshfs_host_key_args
-    host_key_args = sshfs_host_key_args(resolve_ssh_options())
+    try:
+        host_key_args = sshfs_host_key_args(resolve_ssh_options(ssh_known_hosts_mode))
+    except ValueError as e:
+        logger.error("SSH host-key resolution failed", host=host, error=str(e))
+        return {"mounted": False, "mount_point": None, "error": str(e)}
 
     # Build sshfs command
     cmd = [

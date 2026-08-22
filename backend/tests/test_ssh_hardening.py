@@ -11,6 +11,7 @@ All tests mock the subprocess/asyncssh calls — no real network.
 """
 
 import asyncio
+import os
 import shutil
 from types import SimpleNamespace
 
@@ -176,3 +177,91 @@ async def test_connect_none_known_hosts_is_none(monkeypatch):
     ssh = SSHFilesystem(host="host.example.com")
     await ssh.connect()
     assert captured["kwargs"]["known_hosts"] is None
+
+
+# ─── Films/install endpoints: strict SSH without known_hosts → clean 4xx, never 500 ──
+
+async def _make_ssh_strict_film(async_session, tmp_path, monkeypatch, video_path="/media/SSH Film/movie.mkv"):
+    """Build a film + ssh source under strict mode with no known_hosts file."""
+    from app.core import config as config_module
+    from app.models.database import Film, Library, LibrarySource
+
+    monkeypatch.setenv("HOME", str(tmp_path))  # empty HOME → no ~/.ssh/known_hosts
+    monkeypatch.setattr(config_module.settings, "ssh_known_hosts", "strict")
+
+    lib = Library(name="Lib")
+    async_session.add(lib)
+    await async_session.commit()
+    await async_session.refresh(lib)
+
+    src = LibrarySource(
+        library_id=lib.id,
+        source_type="ssh",
+        path="/media",
+        ssh_host="host.example.com",
+        ssh_port=22,
+        ssh_username="root",
+        ssh_remote_path="/media",
+        enabled=True,
+        mount_point=None,
+    )
+    async_session.add(src)
+    await async_session.commit()
+
+    film = Film(
+        title="SSH Film",
+        library_id=lib.id,
+        path="/media/SSH Film",
+        video_path=video_path,
+        source_language="en",
+        target_language="fr",
+    )
+    async_session.add(film)
+    await async_session.commit()
+    await async_session.refresh(film)
+    return film
+
+
+async def test_film_transcribe_ssh_strict_no_known_hosts_returns_400(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    """A films endpoint must NOT 500 when SSH strict mode has no known_hosts file."""
+    film = await _make_ssh_strict_film(async_session, tmp_path, monkeypatch)
+    resp = await async_client.post(f"/api/films/{film.id}/transcribe")
+    assert resp.status_code == 400
+    assert "known_hosts" in resp.json()["detail"].lower()
+
+
+async def test_install_ssh_strict_no_known_hosts_returns_400(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    """POST /tasks/{id}/install must NOT 500 when SSH strict mode lacks known_hosts."""
+    from app.models.database import TranslationTask, TaskStatusEnum
+    from app.services.workdir import output_dir
+
+    film = await _make_ssh_strict_film(async_session, tmp_path, monkeypatch)
+
+    # A completed task whose output file physically exists (endpoint pre-checks it).
+    out_dir = output_dir(film.id)
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, "out.srt")
+    with open(target, "w") as f:
+        f.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+
+    task = TranslationTask(
+        film_id=film.id,
+        task_type="translation",
+        source_filename="in.srt",
+        source_format="srt",
+        source_language="en",
+        target_filename="out.srt",
+        target_path=target,
+        status=TaskStatusEnum.completed,
+    )
+    async_session.add(task)
+    await async_session.commit()
+    await async_session.refresh(task)
+
+    resp = await async_client.post(f"/api/tasks/{task.id}/install")
+    assert resp.status_code == 400
+    assert "known_hosts" in resp.json()["detail"].lower()

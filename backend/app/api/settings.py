@@ -42,14 +42,15 @@ async def update_settings(
 
 
 @router.post("/test-openai")
-async def test_openai():
+async def test_openai(session: AsyncSession = Depends(get_session)):
     """Test connectivity to the configured OpenAI-compatible API."""
-    from app.core.config import settings as app_settings
+    from app.core.runtime_settings import get_network_allow_private
     from app.core.net_safety import assert_safe_destination
 
     base_url = await settings_service.get_async("openai_base_url") or "https://api.openai.com/v1"
+    allow_private = await get_network_allow_private(session=session)
     try:
-        assert_safe_destination(base_url, allow_private=getattr(app_settings, "network_allow_private", False))
+        assert_safe_destination(base_url, allow_private=allow_private)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
 
@@ -64,6 +65,7 @@ async def test_openai():
 @router.post("/openai-models")
 async def list_openai_models(
     body: OpenAIModelsRequest,
+    session: AsyncSession = Depends(get_session),
 ):
     """Fetch the list of available models from an OpenAI-compatible API.
 
@@ -71,14 +73,15 @@ async def list_openai_models(
     used. Sending it in the POST body (not the query string) keeps it out of
     access logs.
     """
-    from app.core.config import settings as app_settings
+    from app.core.runtime_settings import get_network_allow_private
     from app.core.net_safety import assert_safe_destination
 
     # SSRF: refuse private/internal base URLs unless explicitly allowed.
+    allow_private = await get_network_allow_private(session=session)
     try:
         assert_safe_destination(
             body.base_url,
-            allow_private=getattr(app_settings, "network_allow_private", False),
+            allow_private=allow_private,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

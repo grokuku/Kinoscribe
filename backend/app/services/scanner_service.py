@@ -261,12 +261,14 @@ class SSHFilesystem(FilesystemProvider):
         username: str = 'root',
         password: Optional[str] = None,
         private_key_path: Optional[str] = None,
+        known_hosts_mode: Optional[str] = None,
     ):
         self.host = host
         self.port = port
         self.username = username
         self.password = password
         self.private_key_path = private_key_path
+        self.known_hosts_mode = known_hosts_mode
         self._conn = None
         self._sftp = None
 
@@ -276,7 +278,17 @@ class SSHFilesystem(FilesystemProvider):
         from app.core.ssh import asyncssh_known_hosts, resolve_ssh_options
 
         # Resolve known_hosts policy (strict/auto/none/path).
-        options = resolve_ssh_options()
+        # `known_hosts_mode` (when provided) carries the DB-resolved value so the
+        # UI toggle is honoured at runtime; otherwise env app_settings is used.
+        try:
+            options = resolve_ssh_options(self.known_hosts_mode)
+        except ValueError as e:
+            # Missing known_hosts in strict mode (or an invalid path) — surface a
+            # clean, actionable ValueError so callers can map it to a 4xx/clean
+            # error instead of letting it bubble up as an unhandled 500.
+            raise ValueError(
+                f"SSH host-key verification cannot proceed: {e}"
+            ) from e
         known_hosts_policy = asyncssh_known_hosts(options)
 
         kwargs = {
@@ -575,10 +587,12 @@ async def test_ssh_connection(
     host: str, port: int = 22, username: str = 'root',
     password: Optional[str] = None, private_key_path: Optional[str] = None,
     remote_path: Optional[str] = None,
+    known_hosts_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Test SSH connection and optionally list target directory."""
     ssh = SSHFilesystem(host=host, port=port, username=username,
-                        password=password, private_key_path=private_key_path)
+                        password=password, private_key_path=private_key_path,
+                        known_hosts_mode=known_hosts_mode)
     try:
         await ssh.connect()
         result: Dict[str, Any] = {"connected": True, "host": host, "username": username}
@@ -721,7 +735,9 @@ class ScannerService:
                         else:
                             # Fallback: try SSH filesystem directly
                             if source.source_type == "ssh":
-                                fs = await self._connect_ssh(source, progress)
+                                from app.core.runtime_settings import get_ssh_known_hosts
+                                kh_mode = await get_ssh_known_hosts(session=session)
+                                fs = await self._connect_ssh(source, progress, known_hosts_mode=kh_mode)
                                 if fs is None:
                                     continue
                                 scan_path = source.ssh_remote_path or source.path
@@ -907,7 +923,7 @@ class ScannerService:
                     found=progress.films_found, created=progress.films_created,
                     updated=progress.films_updated, errors=len(progress.errors))
 
-    async def _connect_ssh(self, source, progress: ScanProgress) -> Optional[SSHFilesystem]:
+    async def _connect_ssh(self, source, progress: ScanProgress, known_hosts_mode: Optional[str] = None) -> Optional[SSHFilesystem]:
         """Connect to SSH source. Returns filesystem or None on failure."""
         from app.core.crypto import decrypt
         ssh = SSHFilesystem(
@@ -916,6 +932,7 @@ class ScannerService:
             username=source.ssh_username or 'root',
             password=decrypt(source.ssh_password) if source.ssh_auth_type == 'password' else None,
             private_key_path=source.ssh_private_key_path if source.ssh_auth_type == 'key' else None,
+            known_hosts_mode=known_hosts_mode,
         )
         try:
             await ssh.connect()

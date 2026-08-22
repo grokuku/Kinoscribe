@@ -114,8 +114,13 @@ def running_count() -> int:
 
 async def recover_pending_tasks():
     """
-    Start 'pending' tasks that were never started.
-    Called on boot after stale task recovery.
+    Re-start tasks that were genuinely launched but left in 'pending' state
+    after a crash. Called on boot after stale task recovery.
+
+    Only tasks whose `started_at` is set are recovered. Uploads / translate-
+    existing create a task in 'pending' with `started_at` NULL and wait for the
+    user to call /start — those are NEVER auto-started here (otherwise a never-
+    launched upload would spontaneously start at reboot and burn LLM credits).
     """
     from app.core.database import async_session
     from app.models.database import TranslationTask
@@ -124,7 +129,8 @@ async def recover_pending_tasks():
     async with async_session() as session:
         result = await session.execute(
             select(TranslationTask).where(
-                TranslationTask.status == "pending"
+                TranslationTask.status == "pending",
+                TranslationTask.started_at.isnot(None),
             )
         )
         pending = result.scalars().all()

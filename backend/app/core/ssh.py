@@ -21,8 +21,14 @@ import os
 from app.core.config import settings
 
 
-def resolve_ssh_options():
+def resolve_ssh_options(mode=None):
     """Resolve SSH host-key options from the current config.
+
+    Args:
+        mode: optional explicit `ssh_known_hosts` value (e.g. resolved from the
+            DB by an async caller). When omitted, falls back to env
+            `app_settings.ssh_known_hosts`. This keeps DB > env priority while
+            staying usable in purely synchronous contexts (no session).
 
     Returns:
         dict with:
@@ -32,7 +38,7 @@ def resolve_ssh_options():
           known_hosts_file           — same as user_known_hosts_file (alias for asyncssh)
           error                      — None unless an explicit failure occurred
     """
-    raw = (settings.ssh_known_hosts or "strict").strip()
+    raw = (mode if mode is not None else settings.ssh_known_hosts or "strict").strip()
     mode = raw.lower()
 
     default_kh = os.path.expanduser("~/.ssh/known_hosts")

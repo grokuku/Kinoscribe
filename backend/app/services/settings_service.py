@@ -353,6 +353,10 @@ class SettingsService:
         import aiohttp
 
         url = (base_url or await self.get_async("openai_base_url")).rstrip("/")
+        # NOTE: redirects are NOT followed (allow_redirects=False below, SSRF-safe).
+        # Therefore `url` must be the FINAL endpoint — a base_url that relies on a
+        # 3xx redirect (e.g. a custom proxy that redirects to append `/v1`) will
+        # fail. Configure the full path (e.g. `.../v1`) explicitly.
         # An empty or masked api_key means "use the stored key" — never send a
         # masked/empty placeholder as a real credential.
         if not api_key or api_key == self.SENSITIVE_MASK:
@@ -370,6 +374,7 @@ class SettingsService:
                     models_url,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=10),
+                    allow_redirects=False,
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()

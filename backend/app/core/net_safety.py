@@ -124,7 +124,7 @@ def _ip_is_unsafe(ip: str) -> bool:
     # IPv6
     if addr.is_loopback or addr.is_link_local or addr.is_multicast:
         return True
-    if addr.is_private or addr.is_unique_local:  # fc00::/7 and fec0::/10
+    if addr.is_private or addr.is_site_local:  # fc00::/7 and fec0::/10
         return True
     if addr.is_unspecified:
         return True

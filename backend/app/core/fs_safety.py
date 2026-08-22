@@ -9,6 +9,50 @@ import os
 from typing import Optional
 
 
+def sanitize_upload_filename(raw_name: Optional[str], fallback: str = "subtitle.srt") -> str:
+    """Sanitize a client-supplied upload filename.
+
+    Client-supplied filenames are untrusted: they may carry path separators
+    ('/' or '\\'), traversal sequences ('..') or NUL bytes, and must never be
+    joined onto a server directory as-is.
+
+    Policy:
+      - missing/empty name → returns `fallback` (legacy behaviour),
+      - a plain basename (no separator, no traversal component, no NUL)
+        is returned as-is, stripped,
+      - anything else raises ValueError so the caller can answer HTTP 400
+        instead of silently rewriting an obviously hostile name.
+    """
+    if not raw_name:
+        return fallback
+    stripped = raw_name.strip()
+    name = os.path.basename(stripped.replace("\\", "/"))
+    if (
+        not name
+        or name in (".", "..")
+        or "\x00" in name
+        or name != stripped  # separators / '..' components were removed above
+    ):
+        raise ValueError(f"Unsafe filename: {raw_name!r}")
+    return name
+
+
+def safe_upload_path(root_dir: str, filename: str) -> str:
+    """Join a sanitized bare `filename` onto `root_dir`, refusing any escape.
+
+    Defense in depth for uploads: even if a non-sanitized name slips through,
+    the resolved target (symlink-aware via realpath) must be a strict child of
+    `root_dir`. Unlike :func:`ensure_within`, the target does NOT need to exist
+    yet — it is about to be created. Raises ValueError on violation and returns
+    the absolute target path on success.
+    """
+    root_real = os.path.realpath(root_dir)
+    target = os.path.realpath(os.path.join(root_real, filename))
+    if not target.startswith(root_real + os.sep):
+        raise ValueError(f"Filename escapes the allowed directory: {filename}")
+    return target
+
+
 def ensure_within(allowed_root: str, user_path: str) -> str:
     """Validate that `user_path` is a real file strictly inside `allowed_root`.
 

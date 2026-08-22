@@ -17,13 +17,16 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
-def _assert_safe_llm_destination(base_url: str) -> None:
-    """Re-validate the LLM base URL right before connecting (anti-DNS-rebinding)."""
+def _assert_safe_llm_destination(base_url: str, allow_private=None) -> None:
+    """Re-validate the LLM base URL right before connecting (anti-DNS-rebinding).
+
+    `allow_private` is the DB-resolved `network_allow_private` toggle threaded
+    from the caller (source of truth). When None, falls back to env settings.
+    """
     from app.core.net_safety import assert_safe_destination
-    assert_safe_destination(
-        base_url,
-        allow_private=getattr(settings, "network_allow_private", False),
-    )
+    if allow_private is None:
+        allow_private = getattr(settings, "network_allow_private", False)
+    assert_safe_destination(base_url, allow_private=allow_private)
 
 
 # ─── Message types ──────────────────────────────────────────────────────────
@@ -110,10 +113,13 @@ class OpenAIProvider(LLMProvider):
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        allow_private: Optional[bool] = None,
     ):
         self.base_url = (base_url or settings.openai_base_url).rstrip("/")
         self.api_key = api_key or settings.openai_api_key or ""
         self.model = model or settings.openai_model
+        # DB-resolved `network_allow_private` toggle (None → env fallback).
+        self.allow_private = allow_private
 
     async def chat(
         self,
@@ -134,7 +140,10 @@ class OpenAIProvider(LLMProvider):
         """
         url = f"{self.base_url}/chat/completions"
         # Anti-DNS-rebinding: re-validate the destination at connect time.
-        _assert_safe_llm_destination(self.base_url)
+        # NOTE: redirects are NOT followed (allow_redirects=False below, SSRF-safe).
+        # base_url must be the FINAL endpoint — do not rely on a 3xx redirect to
+        # append `/v1`; configure the full path explicitly.
+        _assert_safe_llm_destination(self.base_url, allow_private=self.allow_private)
         payload: dict = {
             "model": model or self.model,
             "messages": [m.to_dict() for m in messages],
@@ -159,7 +168,7 @@ class OpenAIProvider(LLMProvider):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
+                async with session.post(url, json=payload, headers=headers, allow_redirects=False) as resp:
                     if resp.status != 200:
                         error_body = await resp.text()
                         logger.error(
@@ -207,7 +216,10 @@ class OpenAIProvider(LLMProvider):
         """
         url = f"{self.base_url}/chat/completions"
         # Anti-DNS-rebinding: re-validate the destination at connect time.
-        _assert_safe_llm_destination(self.base_url)
+        # NOTE: redirects are NOT followed (allow_redirects=False below, SSRF-safe).
+        # base_url must be the FINAL endpoint — do not rely on a 3xx redirect to
+        # append `/v1`; configure the full path explicitly.
+        _assert_safe_llm_destination(self.base_url, allow_private=self.allow_private)
         payload = {
             "model": model or self.model,
             "messages": [m.to_dict() for m in messages],
@@ -223,7 +235,7 @@ class OpenAIProvider(LLMProvider):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
+                async with session.post(url, json=payload, headers=headers, allow_redirects=False) as resp:
                     if resp.status != 200:
                         error_body = await resp.text()
                         raise RuntimeError(

@@ -142,9 +142,18 @@ async def delete_film(
     if not film:
         raise HTTPException(404, "Film not found")
 
-    # Collect paths before deleting the ORM object
+    # Collect paths before deleting the ORM object.
+    # Only delete posters that live in the app's poster cache (data/posters/).
+    # A poster_path pointing into the user's source/media directory (NAS or
+    # local library) MUST be left intact — deleting it would destroy user data.
     paths_to_clean = []
-    if film.poster_path and os.path.isfile(film.poster_path):
+    from app.services.scanner_service import POSTER_CACHE_DIR
+    poster_cache = os.path.realpath(POSTER_CACHE_DIR)
+    if (
+        film.poster_path
+        and os.path.isfile(film.poster_path)
+        and os.path.realpath(film.poster_path).startswith(poster_cache + os.sep)
+    ):
         paths_to_clean.append(film.poster_path)
     # Clean all work/output dirs for this film
     from app.services.workdir import clean_all_for_film
@@ -205,12 +214,15 @@ async def rescan_film(
             try:
                 # Choose filesystem
                 if source and source.source_type == 'ssh':
+                    from app.core.runtime_settings import get_ssh_known_hosts
+                    kh_mode = await get_ssh_known_hosts(session=s)
                     fs = SSHFilesystem(
                         host=source.ssh_host,
                         port=source.ssh_port or 22,
                         username=source.ssh_username or 'root',
                         password=decrypt(source.ssh_password) if source.ssh_auth_type == 'password' else None,
                         private_key_path=source.ssh_private_key_path if source.ssh_auth_type == 'key' else None,
+                        known_hosts_mode=kh_mode,
                     )
                     await fs.connect()
                 else:
@@ -302,19 +314,47 @@ async def enrich_film_metadata(
         film.summary = result.plot
         updated = True
     if result.poster_url and not film.poster_path:
-        # Download and cache poster
-        import hashlib
+        # Download and cache poster — off the event loop (blocking socket I/O) with
+        # an explicit timeout, and guarded against SSRF (private/internal hosts).
         import urllib.request
+        from app.core.net_safety import assert_safe_destination
+        from app.core.runtime_settings import get_network_allow_private
         try:
-            cache_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'posters')
-            os.makedirs(cache_dir, exist_ok=True)
-            ext = '.jpg'
-            if 'png' in (result.poster_url or ''):
-                ext = '.png'
-            poster_path = os.path.join(cache_dir, f"{film_id}{ext}")
-            urllib.request.urlretrieve(result.poster_url, poster_path)
-            film.poster_path = poster_path
-            updated = True
+            allow_private = await get_network_allow_private(session=session)
+            try:
+                assert_safe_destination(result.poster_url, allow_private=allow_private)
+            except ValueError as e:
+                logger.warning("Poster URL blocked by SSRF guard", url=result.poster_url, error=str(e))
+            else:
+                cache_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'posters')
+                os.makedirs(cache_dir, exist_ok=True)
+                ext = '.jpg'
+                if 'png' in (result.poster_url or ''):
+                    ext = '.png'
+                poster_path = os.path.join(cache_dir, f"{film_id}{ext}")
+
+                def _download(url: str, path: str) -> None:
+                    # Write to a temp file then atomically replace the target so
+                    # a partial/aborted download never leaves a corrupt poster
+                    # that poster_path would point at. The temp file is removed
+                    # on any failure.
+                    tmp_path = path + ".tmp"
+                    try:
+                        with urllib.request.urlopen(url, timeout=10) as resp:
+                            with open(tmp_path, "wb") as f:
+                                f.write(resp.read())
+                        os.replace(tmp_path, path)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                        raise
+
+                await asyncio.to_thread(_download, result.poster_url, poster_path)
+                # Only publish the new poster path after the download succeeded.
+                film.poster_path = poster_path
+                updated = True
         except Exception as e:
             logger.warning("Failed to download poster", url=result.poster_url, error=str(e))
 
@@ -419,6 +459,11 @@ async def stream_film_video(
         accessible_path = await _ensure_local_video(film, session)
         logger.info("video-stream: resolved", accessible_path=accessible_path, 
                    exists=os.path.isfile(accessible_path) if accessible_path else False)
+    except HTTPException:
+        # _ensure_local_video raises precise 400/502 errors (bad SSH config, no
+        # accessible video, strict host-key failure). Re-raise them instead of
+        # swallowing them into a misleading 404 below.
+        raise
     except Exception as e:
         logger.error("video-stream: error resolving path", error=str(e))
         accessible_path = None
@@ -479,6 +524,9 @@ async def _ensure_local_video(film: Film, session) -> str:
     from app.services.scanner_service import SSHFilesystem
     from app.core.crypto import decrypt
     from app.services.workdir import work_dir
+    from app.core.runtime_settings import get_ssh_known_hosts
+
+    kh_mode = await get_ssh_known_hosts(session=session)
 
     result = await session.execute(
         select(LibrarySource).where(LibrarySource.library_id == film.library_id)
@@ -494,8 +542,15 @@ async def _ensure_local_video(film: Film, session) -> str:
                 username=source.ssh_username or "root",
                 password=decrypt(source.ssh_password) if source.ssh_auth_type == "password" else None,
                 private_key_path=source.ssh_private_key_path if source.ssh_auth_type == "key" else None,
+                known_hosts_mode=kh_mode,
             )
-            await fs.connect()
+            try:
+                await fs.connect()
+            except ValueError as e:
+                # Strict mode without known_hosts (or bad path) — clean 400, not a 500.
+                raise HTTPException(400, str(e))
+            except Exception as e:
+                raise HTTPException(502, f"SSH connection failed: {e}")
             try:
                 local_dir = os.path.join(work_dir(film.id), "video")
                 os.makedirs(local_dir, exist_ok=True)
@@ -525,6 +580,9 @@ async def _list_film_subtitles_raw(film_id: str, session) -> list[dict]:
     from app.models.database import LibrarySource, Library
 
     migrate_legacy_dirs(film_id)
+
+    from app.core.runtime_settings import get_ssh_known_hosts
+    kh_mode = await get_ssh_known_hosts(session=session)
 
     film = await session.get(Film, film_id)
     if not film:
@@ -582,6 +640,7 @@ async def _list_film_subtitles_raw(film_id: str, session) -> list[dict]:
                                     username=source.ssh_username or "root",
                                     password=decrypt(source.ssh_password) if source.ssh_auth_type == "password" else None,
                                     private_key_path=source.ssh_private_key_path if source.ssh_auth_type == "key" else None,
+                                    known_hosts_mode=kh_mode,
                                 )
                                 await fs.connect()
                                 break
@@ -712,7 +771,9 @@ async def analyze_film_context(
                 base_url = await settings_service.get(s, "openai_base_url") or "https://api.openai.com/v1"
                 api_key = await settings_service.get(s, "openai_api_key") or ""
                 model = await settings_service.get(s, "openai_model") or "gpt-4o-mini"
-                llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=model)
+                from app.core.runtime_settings import get_network_allow_private
+                allow_private = await get_network_allow_private(session=s)
+                llm = OpenAIProvider(base_url=base_url, api_key=api_key, model=model, allow_private=allow_private)
                 ctx = ContextService(llm)
                 sub_svc = SubtitleService()
 
@@ -848,6 +909,34 @@ async def sync_subtitles(
     if not film.video_path:
         raise HTTPException(400, "No video file found for this film.")
 
+    # Validate the subtitle path is a real file inside an allowed root
+    # (work dir, output dir, uploads, or the film's source dir). This
+    # prevents arbitrary file reads via subtitle_path traversal.
+    if not subtitle_path or not subtitle_path.strip():
+        raise HTTPException(400, "subtitle_path is required")
+    from app.services.workdir import (
+        work_dir as get_work_dir, output_dir as get_output_dir,
+        uploads_dir as get_uploads_dir,
+    )
+    roots = [get_work_dir(film_id), get_output_dir(film_id), get_uploads_dir(film_id)]
+    # Legacy compat: files still under data/uploads/{film_id}/ are allowed (mirrors
+    # translate_existing_subtitle). Note: we do NOT call migrate_legacy_dirs here —
+    # that would move the file out from under the caller-supplied legacy path before
+    # it is validated.
+    roots.append(os.path.join("data", "uploads"))
+    if film.path and os.path.isdir(film.path):
+        roots.append(film.path)
+    resolved = None
+    for root in roots:
+        try:
+            resolved = ensure_within(root, subtitle_path)
+            break
+        except ValueError:
+            continue
+    if resolved is None:
+        raise HTTPException(400, "Access denied: file path is outside allowed directories")
+    subtitle_path = resolved
+
     # Ensure video is accessible locally (download from SSH if needed)
     video_path = await _ensure_local_video(film, session)
 
@@ -895,7 +984,7 @@ async def get_film_tracks(
     if not film.video_path:
         raise HTTPException(400, "No video file registered for this film. Run a library scan first.")
 
-    if not check_ffmpeg_available():
+    if not await asyncio.to_thread(check_ffmpeg_available):
         raise HTTPException(501, "ffmpeg/ffprobe not installed on the server. Install both to use track discovery.")
     logger.info("tracks: start", film_id=film_id, video_path=film.video_path)
 
@@ -943,7 +1032,7 @@ async def extract_film_subtitles(
     if not film.video_path:
         raise HTTPException(400, "No video file registered for this film.")
 
-    if not check_ffmpeg_available():
+    if not await asyncio.to_thread(check_ffmpeg_available):
         raise HTTPException(501, "ffmpeg/ffprobe not installed on the server.")
 
     # Ensure video is accessible locally (download from SSH if needed)
@@ -1007,7 +1096,7 @@ async def extract_film_audio(
     if not film.video_path:
         raise HTTPException(400, "No video file registered for this film.")
 
-    if not check_ffmpeg_available():
+    if not await asyncio.to_thread(check_ffmpeg_available):
         raise HTTPException(501, "ffmpeg/ffprobe not installed on the server.")
 
     # Ensure video is accessible locally (download from SSH if needed)

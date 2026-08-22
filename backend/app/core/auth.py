@@ -91,6 +91,7 @@ def set_session_cookie(response: Response, username: str) -> None:
         httponly=True,
         samesite="lax",
         path="/",
+        secure=settings.auth_cookie_secure,
     )
 
 
@@ -99,15 +100,126 @@ def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=COOKIE_NAME, path="/")
 
 
+# ─── Logout revocation (in-memory denylist) ────────────────────────────────
+#
+# The session cookie is stateless: there is no server-side session store, so a
+# stolen cookie keeps working until its `exp` timestamp. To make logout actually
+# invalidate a token we keep a small in-memory denylist keyed by the token value,
+# retained only until the token's own expiry. This is deliberately minimal:
+#
+#   - Per-process memory, not shared across instances (acceptable for a single-
+#     node deployment; scale-out would need a shared store like Redis).
+#   - Entries self-prune on expiry, so the map stays bounded by active tokens.
+#   - After a process restart the denylist is empty again (the tradeoff of a
+#     stateless, restart-safe design); the bounded TTL (auth_session_ttl)
+#     keeps the exposure window finite.
+_revoked_tokens: dict[str, float] = {}
+
+
+def _prune_revoked(now: float) -> None:
+    for token in list(_revoked_tokens):
+        if _revoked_tokens[token] < now:
+            del _revoked_tokens[token]
+
+
+def revoke_token(token: str) -> None:
+    """Add a session token to the in-memory denylist until its own expiry.
+
+    If the token is invalid/already expired we still record it so a forged
+    re-play can't resurrect a session; pruning keeps the map bounded.
+    """
+    now = time.time()
+    payload = _verify(token)
+    exp = payload.get("exp", now) if isinstance(payload, dict) else now
+    _revoked_tokens[token] = exp
+    _prune_revoked(now)
+
+
+def is_token_revoked(token: str) -> bool:
+    """True if a token has been invalidated by logout (and not yet expired)."""
+    _prune_revoked(time.time())
+    return token in _revoked_tokens
+
+
+def reset_session_store() -> None:
+    """Clear the revocation denylist (test helper / admin reset)."""
+    _revoked_tokens.clear()
+
+
 def get_current_user(request: Request) -> str:
     """Return the authenticated username from the signed cookie, or raise 401."""
     token = request.cookies.get(COOKIE_NAME)
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if is_token_revoked(token):
+        raise HTTPException(status_code=401, detail="Session revoked")
     payload = _verify(token)
     if not payload or not payload.get("u"):
         raise HTTPException(status_code=401, detail="Invalid or expired session")
     return payload["u"]
+
+
+# ─── Login rate limiting (in-memory) ───────────────────────────────────────
+#
+# A simple brute-force guard for POST /api/auth/login. Per client IP we track a
+# sliding window of *failed* attempts; once `LOGIN_MAX_FAILURES` are seen within
+# `LOGIN_WINDOW` seconds the IP is blocked for `LOGIN_BLOCK` seconds.
+#
+# In-memory only (per process), so it does not scale across instances — the
+# tradeoff is documented and acceptable for a single-node deployment.
+import collections
+
+LOGIN_MAX_FAILURES = 5      # failed attempts allowed in the window
+LOGIN_WINDOW = 60           # seconds
+LOGIN_BLOCK = 60            # seconds the IP stays blocked once the limit is hit
+
+_login_failures: dict[str, collections.deque] = {}
+_login_blocked_until: dict[str, float] = {}
+
+
+def _prune_login_failures(now: float, ip: str) -> None:
+    q = _login_failures.get(ip)
+    if not q:
+        return
+    while q and q[0] < now - LOGIN_WINDOW:
+        q.popleft()
+    if not q:
+        _login_failures.pop(ip, None)
+
+
+def login_is_blocked(ip: str) -> bool:
+    """Whether the given client IP is currently blocked from logging in."""
+    now = time.time()
+    until = _login_blocked_until.get(ip, 0.0)
+    if until > now:
+        return True
+    if until:
+        _login_blocked_until.pop(ip, None)
+    _prune_login_failures(now, ip)
+    return False
+
+
+def record_login_failure(ip: str) -> None:
+    """Record a failed login attempt for an IP; block it once the limit is hit."""
+    now = time.time()
+    _prune_login_failures(now, ip)
+    q = _login_failures.setdefault(ip, collections.deque())
+    q.append(now)
+    if len(q) >= LOGIN_MAX_FAILURES:
+        _login_blocked_until[ip] = now + LOGIN_BLOCK
+        _login_failures.pop(ip, None)  # counter resets once the block lifts
+
+
+def record_login_success(ip: str) -> None:
+    """On a successful login, drop the failure history for that IP."""
+    _login_failures.pop(ip, None)
+    _login_blocked_until.pop(ip, None)
+
+
+def reset_login_limiter() -> None:
+    """Clear the rate-limiter state (test helper)."""
+    _login_failures.clear()
+    _login_blocked_until.clear()
 
 
 # ─── Credential checking ───────────────────────────────────────────────────

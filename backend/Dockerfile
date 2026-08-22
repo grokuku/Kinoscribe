@@ -6,8 +6,8 @@ WORKDIR /app
 COPY requirements.lock .
 
 # Install all pinned dependencies from the lockfile (reproducible builds).
-RUN pip install --no-cache-dir -r requirements.lock || \
-    echo "⚠️  dependency install incomplete — check requirements.lock"
+# Failing loudly here is important — a partial install would break at runtime.
+RUN pip install --no-cache-dir -r requirements.lock
 
 # ─── Runtime stage ─────────────────────────────────────────────
 FROM python:3.11-slim

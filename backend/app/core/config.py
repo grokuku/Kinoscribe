@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # Empty by default → a random key is generated and logged at startup.
     # A strong key must be provided in production.
     secret_key: str = ""
+    # True when SECRET_KEY was absent at boot and a random key was generated.
+    # Used to refuse starting with undecryptable encrypted secrets (e.g. SSH
+    # passwords stored in the DB) when the key is not persisted across boots.
+    _secret_key_was_empty: bool = False
     # SSH host key verification: 'strict' (default, verify), 'auto' (use known_hosts if present else accept-all), 'none' (accept all), or path to a known_hosts file
     ssh_known_hosts: str = "strict"
 
@@ -41,6 +45,9 @@ class Settings(BaseSettings):
     auth_password: str = ""
     auth_password_hash: str = ""  # sha256 hex of password (optional, takes precedence)
     auth_session_ttl: int = 604800  # seconds — 7 days by default
+    # Set the `Secure` flag on the session cookie. Safe to enable behind HTTPS.
+    # Default off so plain-HTTP local deployments (LAN, Docker, dev) keep working.
+    auth_cookie_secure: bool = False
 
     # ─── Database ──────────────────────────────────────
     database_url: str = "sqlite+aiosqlite:///./data/subtitle_translator.db"
@@ -83,6 +90,7 @@ class Settings(BaseSettings):
         """
         if not self.secret_key:
             self.secret_key = secrets.token_urlsafe(48)
+            self._secret_key_was_empty = True
             logger.warning(
                 "SECRET_KEY not set — generated a random one. "
                 "Sessions will be invalidated on restart. "

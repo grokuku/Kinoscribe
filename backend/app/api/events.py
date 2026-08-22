@@ -13,6 +13,7 @@ import json
 from typing import AsyncGenerator
 
 from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,19 @@ router = APIRouter(prefix="/tasks/events", tags=["events"])
 
 # Tracking connected clients for cleanup
 _connected_clients: set[str] = set()
+
+
+class EventStreamResponse(StreamingResponse):
+    """StreamingResponse that advertises ``text/event-stream`` in OpenAPI.
+
+    FastAPI derives the documented 200 content type from the route's
+    ``response_class.media_type``. Returning a bare StreamingResponse left the
+    generated schema claiming ``application/json`` while the endpoint actually
+    streams SSE — so clients (and contract tests) saw the wrong media type.
+    Setting ``media_type`` at class level fixes the advertised contract.
+    """
+
+    media_type = "text/event-stream"
 
 
 _ACTIVE_STATUSES = {
@@ -116,17 +130,14 @@ async def task_events_generator(request: Request, limit: int = 50) -> AsyncGener
         logger.info("SSE client disconnected", clients=len(_connected_clients))
 
 
-@router.get("")
+@router.get("", response_class=EventStreamResponse)
 async def task_events(
     request: Request,
     limit: int = 50,
 ):
     """SSE endpoint for real-time task progress updates."""
-    from fastapi.responses import StreamingResponse
-
-    return StreamingResponse(
+    return EventStreamResponse(
         task_events_generator(request, limit=limit),
-        media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",

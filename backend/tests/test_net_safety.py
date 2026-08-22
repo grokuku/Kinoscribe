@@ -349,6 +349,10 @@ async def test_add_source_strict_no_known_hosts_no_500(
     # keep HOME empty so ~/.ssh/known_hosts does not exist (strict → error).
     monkeypatch.setattr(shutil, "which", lambda name: name == "sshfs")
     monkeypatch.setattr(mount_service, "_ensure_fuse_config", lambda: None)
+    # Hermetic: redirect the mount base dir into tmp_path so the real mount flow
+    # (mount_base_dir → os.makedirs on /app/data/mounts) never touches a real
+    # system path like /app, which is not writable on CI runners.
+    monkeypatch.setattr(mount_service, "mount_base_dir", lambda: str(tmp_path))
     monkeypatch.setattr(config_module.settings, "mount_enabled", True)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(config_module.settings, "ssh_known_hosts", "strict")

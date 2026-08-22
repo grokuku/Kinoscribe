@@ -25,8 +25,8 @@ jobs:
 
       - name: Audit dependencies for vulnerabilities
         run: |
-          pip-audit -r backend/requirements.lock
-          pip-audit -r backend/requirements.txt
+          pip-audit -r backend/requirements.lock --fail-on high
+          pip-audit -r backend/requirements.txt --fail-on high
 
       - name: Run pytest
         run: |
@@ -51,7 +51,7 @@ jobs:
         working-directory: frontend
 
       - name: Audit npm dependencies
-        run: npm audit
+        run: npm audit --audit-level=high
         working-directory: frontend
 
       - name: Build

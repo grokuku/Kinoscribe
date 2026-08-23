@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, Trash2, Languages, Download,
@@ -11,6 +11,7 @@ import { api } from '../api/client';
 import { StatusBadge, TaskProgressBar } from '../components/TaskStatus';
 import SubtitleUploader from '../components/SubtitleUploader';
 import SubtitleViewer from '../components/SubtitleViewer';
+import SubtitleCompareViewer from '../components/SubtitleCompareViewer';
 import type { Task, Character, GlossaryEntry, ExistingSubtitle, TrackInfo, TranslationVersion, SubtitleLine } from '../types';
 
 // ─── Toast / Confirm system ──────────────────────────────────────────────
@@ -64,6 +65,19 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   pipeline: 'Pipeline complet',
 };
 
+// ─── Subtitle helpers ────────────────────────────────────────────────────
+
+function subtitleLangFromFilename(filename: string): string {
+  // Translation output files follow <base>.<lang>.<timestamp>.srt (or
+  // <base>.improved.<lang>.<timestamp>.srt / <base>.<lang>.pipeline.<timestamp>.srt).
+  // Best-effort: pick the first known language token found between dots.
+  const known = Object.keys(LANG_NAMES).filter(k => k !== 'und');
+  for (const code of known) {
+    if (new RegExp(`\.${code}\.`, 'i').test(filename)) return code;
+  }
+  return 'und';
+}
+
 // ─── Main Page ───────────────────────────────────────────────────────────
 
 export default function FilmDetailPage() {
@@ -89,6 +103,10 @@ export default function FilmDetailPage() {
   const [rescanning, setRescanning] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [translations, setTranslations] = useState<TranslationVersion[]>([]);
+  // ── Subtitle preview on the video player ──
+  const [selectedSubtitlePath, setSelectedSubtitlePath] = useState<string>('');
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const subtitleTrackRef = useRef<HTMLTrackElement | null>(null);
   // ── Preview modal state ──
   const [previewTaskId, setPreviewTaskId] = useState<string | null>(null);
   const [previewVersionPath, setPreviewVersionPath] = useState<string | null>(null);
@@ -123,6 +141,43 @@ export default function FilmDetailPage() {
       api.getFilmGlossary(id!).then(setGlossary).catch(() => {});
     }
   }, [film?.analysis_status]);
+
+  // ─── Subtitle track preview ───────────────────────────────────────────
+  const selectedVersion = translations.find(v => v.path === selectedSubtitlePath);
+  const selectedLang = selectedVersion ? subtitleLangFromFilename(selectedVersion.filename) : 'und';
+  const selectedLabel = selectedVersion ? selectedVersion.filename : '';
+
+  useEffect(() => {
+    const video = videoRef.current;
+    // Always start from a clean slate: disable any stale track (covers both
+    // switching between versions and going back to "Aucun").
+    if (video) {
+      Array.from(video.textTracks).forEach(t => { t.mode = 'disabled'; });
+    }
+    if (!selectedSubtitlePath || !selectedLabel) return;
+
+    let cancelled = false;
+    let attempts = 0;
+    const enable = () => {
+      if (cancelled) return;
+      // The <track> element is rendered by React; the browser may only register
+      // its TextTrack asynchronously, so retry briefly before giving up.
+      const trackEl = subtitleTrackRef.current;
+      if (trackEl && trackEl.track) {
+        trackEl.track.mode = 'showing';
+        return;
+      }
+      const list = video ? Array.from(video.textTracks) : [];
+      const t = list.find(x => x.label === selectedLabel);
+      if (t) { t.mode = 'showing'; return; }
+      if (attempts < 50) {
+        attempts += 1;
+        requestAnimationFrame(enable);
+      }
+    };
+    enable();
+    return () => { cancelled = true; };
+  }, [selectedSubtitlePath, selectedLabel]);
 
   // ─── Handlers ────────────────────────────────────────────────────────
   const handleUpload = async (file: File) => {
@@ -349,7 +404,12 @@ export default function FilmDetailPage() {
                 </div>
               )}
               {!previewVersionLoading && previewVersionContent && (
-                <SubtitleViewer lines={previewVersionContent} loading={false} />
+                <SubtitleCompareViewer
+                  filmId={id!}
+                  primaryLines={previewVersionContent}
+                  currentPath={previewVersionPath}
+                  primaryLabel={translations.find(v => v.path === previewVersionPath)?.filename}
+                />
               )}
               {!previewVersionLoading && !previewVersionContent && (
                 <div className="py-16 text-center text-gray-500">Aucun contenu disponible.</div>
@@ -645,10 +705,41 @@ export default function FilmDetailPage() {
             {/* ─── Video player ────────────────────────────────────────── */}
             {film.video_path && (
               <Section title="Lecteur vidéo" icon={<Film className="w-4 h-4" />} isOpen={open.video} onToggle={() => toggle('video')}>
-                <video controls className="w-full rounded-lg bg-black" style={{ maxHeight: '40vh' }}>
+                <video ref={videoRef} controls className="w-full rounded-lg bg-black" style={{ maxHeight: '40vh' }}>
                   <source src={api.getFilmVideoUrl(film.id)} type="video/mp4" />
+                  {selectedSubtitlePath && selectedVersion && (
+                    <track
+                      key={selectedSubtitlePath}
+                      ref={subtitleTrackRef}
+                      kind="subtitles"
+                      src={api.getTranslationVttUrl(film.id, selectedSubtitlePath)}
+                      srcLang={selectedLang}
+                      label={selectedLabel}
+                      default
+                    />
+                  )}
                   Votre navigateur ne supporte pas la lecture vidéo.
                 </video>
+                <div className="mt-3 flex items-center gap-3">
+                  <label htmlFor="subtitle-preview" className="text-xs text-gray-400 shrink-0">Sous-titres (aperçu)</label>
+                  <select
+                    id="subtitle-preview"
+                    value={selectedSubtitlePath}
+                    onChange={e => setSelectedSubtitlePath(e.target.value)}
+                    className="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 flex-1 min-w-0"
+                  >
+                    <option value="">Aucun</option>
+                    {translations.map(v => {
+                      const lang = subtitleLangFromFilename(v.filename);
+                      const name = LANG_NAMES[lang] || lang.toUpperCase() || 'Inconnu';
+                      return (
+                        <option key={v.path} value={v.path}>
+                          {name} — {v.filename}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
                 <p className="text-xs text-gray-500 mt-1">Lecteur local — ne fonctionne pas pour les sources SSH.</p>
               </Section>
             )}

@@ -296,6 +296,20 @@ class ExistingSubtitleOut(BaseModel):
     source: str = "scanner"  # 'scanner' | 'uploaded' | 'extracted' | 'transcribed'
 
 
+class CompareSubtitleOut(BaseModel):
+    """A subtitle file available for side-by-side comparison.
+
+    ``path`` is the absolute path usable by the content endpoints
+    (POST/GET /api/films/{id}/subtitles/content). ``source`` is one of
+    "upload" (user-uploaded original), "work" (extracted / whisper / synced)
+    or "output" (translation).
+    """
+    path: str
+    label: str  # basename shown in the dropdown
+    source: str  # 'upload' | 'work' | 'output'
+    lang: Optional[str] = None  # detected via parse_subtitle_filename when possible
+
+
 class StartFromSubtitle(BaseModel):
     """Start a translation from an existing subtitle file."""
     subtitle_path: str

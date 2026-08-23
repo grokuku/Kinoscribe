@@ -77,6 +77,15 @@ export const api = {
   cleanWorkFiles: (filmId: string, category?: string) =>
     request<{ status: string; film_id: string; category: string }>(`/films/${filmId}/work-files?category=${category || 'all'}`, { method: 'DELETE' }),
 
+  // Subtitle comparison (side-by-side)
+  listCompareSubtitles: (filmId: string) =>
+    request<CompareSubtitle[]>(`/films/${filmId}/subtitles/compare`),
+  readSubtitleContent: (filmId: string, path: string) =>
+    request<{ filename: string; raw_text: string; lines: SubtitleLine[]; line_count: number }>(`/films/${filmId}/subtitles/content`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
   // Tasks
   uploadSubtitle: (filmId: string, file: File) => {
     const form = new FormData();
@@ -125,6 +134,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path }),
     }),
+  // URL of a translation converted to WebVTT, for <track> preview on the player.
+  getTranslationVttUrl: (filmId: string, path: string) =>
+    `/api/films/${filmId}/translations/vtt?path=${encodeURIComponent(path)}`,
 
   // Pipeline
   pipelineFilm: (filmId: string) =>
@@ -149,4 +161,4 @@ export const api = {
     ),
 };
 
-import type { Character, Task, TaskProgress, GlossaryEntry, Setting, ExistingSubtitle, TrackInfo, ExtractedTrack, WorkFiles, TranslationVersion, SubtitleLine } from '../types';
+import type { Character, Task, TaskProgress, GlossaryEntry, Setting, ExistingSubtitle, TrackInfo, ExtractedTrack, WorkFiles, TranslationVersion, SubtitleLine, CompareSubtitle } from '../types';

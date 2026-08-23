@@ -13,10 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
 from app.core.logging import get_logger
 from app.models.database import Film, Character
-from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut, TranslationContentRequest, InstallTranslationRequest
-from app.core.fs_safety import ensure_within
+from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut, CompareSubtitleOut, TranslationContentRequest, InstallTranslationRequest
+from app.core.fs_safety import ensure_within, resolve_within
 
 import os
+import re
 import mimetypes
 from pathlib import Path
 
@@ -884,6 +885,14 @@ async def transcribe_film(
                 use_whisperx=wh_x,
             )
             logger.info("Whisper transcription complete", film_id=film_id, output=result.get("output_path"))
+            # Best-effort: when Whisper ran in generic/unknown mode the SRT is
+            # named whisper_und.srt — detect the language via the LLM and rename
+            # it to whisper.<lang>.srt so the standard naming convention holds.
+            from app.services.language_detect_service import maybe_detect_and_rename
+            renamed = await maybe_detect_and_rename(result.get("output_path"))
+            if renamed:
+                result["output_path"] = renamed
+                logger.info("Whisper transcript renamed with detected language", film_id=film_id, path=renamed)
         except Exception as e:
             logger.error("Whisper transcription failed", film_id=film_id, error=str(e))
 
@@ -1024,6 +1033,7 @@ async def extract_film_subtitles(
     available via GET /films/{id}/subtitles.
     """
     from app.services.media_service import extract_all_subtitles, extract_subtitle_track, check_ffmpeg_available
+    from app.services.scanner_service import parse_subtitle_filename
 
     film = await session.get(Film, film_id)
     if not film:
@@ -1046,10 +1056,14 @@ async def extract_film_subtitles(
                 track_index=track_index,
                 film_id=film_id,
             )
+            # Best-effort: an extracted track with an unknown language tag
+            # (extracted.und.srt) is renamed with its LLM-detected language.
+            from app.services.language_detect_service import maybe_detect_and_rename
+            renamed = await maybe_detect_and_rename(path)
             return {
                 "status": "extracted",
                 "film_id": film_id,
-                "tracks": [{"index": track_index, "path": path}],
+                "tracks": [{"index": track_index, "path": renamed or path}],
             }
         else:
             # Extract all text-based tracks
@@ -1065,6 +1079,23 @@ async def extract_film_subtitles(
                     "tracks": [],
                     "message": "No text-based subtitle tracks found in this video file.",
                 }
+            # Best-effort: detect + rename any track that carries no language
+            # tag ("und") so every extracted file follows <base>.<lang>.srt.
+            from app.services.language_detect_service import maybe_detect_and_rename
+
+            async def _detect_track_language(track):
+                if track.get("language") not in (None, "", "und"):
+                    return track
+                renamed = await maybe_detect_and_rename(track.get("path"))
+                if renamed:
+                    track["path"] = renamed
+                    info = parse_subtitle_filename(os.path.basename(renamed))
+                    tag = info.get("language")
+                    if tag and tag != "und":
+                        track["language"] = tag
+                return track
+
+            await asyncio.gather(*(_detect_track_language(t) for t in results))
             return {
                 "status": "extracted",
                 "film_id": film_id,
@@ -1183,34 +1214,34 @@ async def clean_work_files(
 
 # ─── Translation versions ──────────────────────────────────────────────────
 
-@router.post("/{film_id}/translations/content")
-async def read_translation_content(
-    film_id: str,
-    body: TranslationContentRequest,
-    session: AsyncSession = Depends(get_session),
-):
-    """
-    Read and parse the content of a translated subtitle file by its path.
-    Returns the same structured format as GET /api/tasks/{task_id}/content.
-    Only files inside the film's output or work directory are allowed.
-    """
-    film = await session.get(Film, film_id)
-    if not film:
-        raise HTTPException(404, "Film not found")
+def _resolve_subtitle_file(roots: List[str], user_path: str) -> str:
+    """Resolve ``user_path`` strictly inside one of the allowed ``roots``.
 
-    from app.services.workdir import output_dir as get_output_dir, work_dir as get_work_dir
-    roots = [get_output_dir(film_id), get_work_dir(film_id)]
-
-    file_path = None
+    Returns the resolved absolute path. Raises HTTPException(400) when the path
+    is outside every allowed root (or empty/traversal), and HTTPException(404)
+    when the resolved file does not exist on disk.
+    """
+    resolved = None
     for root in roots:
         try:
-            file_path = ensure_within(root, body.path)
+            resolved = resolve_within(root, user_path)
             break
         except ValueError:
             continue
-    if file_path is None:
-        raise HTTPException(400, f"File not found or outside allowed directory: {body.path}")
+    if resolved is None:
+        raise HTTPException(400, f"Access denied: path is outside allowed directories: {user_path}")
+    if not os.path.isfile(resolved):
+        raise HTTPException(404, f"Subtitle file not found: {user_path}")
+    return resolved
 
+
+def _parse_subtitle_content_file(file_path: str) -> dict:
+    """Parse a subtitle file into the structured {lines, raw_text, ...} payload.
+
+    Mirrors the format used by GET /api/tasks/{task_id}/content so the
+    frontend can reuse the exact same rendering/alignment logic for every
+    subtitle (translation, upload, extract, whisper).
+    """
     from app.services.subtitle_service import SubtitleService
     svc = SubtitleService()
     try:
@@ -1244,6 +1275,161 @@ async def read_translation_content(
         "lines": lines,
         "line_count": len([l for l in lines if l["text"]]),
     }
+
+
+@router.post("/{film_id}/translations/content")
+async def read_translation_content(
+    film_id: str,
+    body: TranslationContentRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Read and parse the content of a translated subtitle file by its path.
+    Returns the same structured format as GET /api/tasks/{task_id}/content.
+    Only files inside the film's output or work directory are allowed.
+    """
+    film = await session.get(Film, film_id)
+    if not film:
+        raise HTTPException(404, "Film not found")
+
+    from app.services.workdir import output_dir as get_output_dir, work_dir as get_work_dir
+    roots = [get_output_dir(film_id), get_work_dir(film_id)]
+
+    file_path = _resolve_subtitle_file(roots, body.path)
+    return _parse_subtitle_content_file(file_path)
+
+
+@router.post("/{film_id}/subtitles/content")
+async def read_subtitle_content(
+    film_id: str,
+    body: TranslationContentRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Read and parse the content of ANY subtitle file for a film, so it can be
+    shown side-by-side with a translation.
+
+    Accepts files inside the film's uploads, work (extracted / whisper / sync)
+    and output roots. Returns the same structured format as
+    POST /api/films/{id}/translations/content.
+    """
+    film = await session.get(Film, film_id)
+    if not film:
+        raise HTTPException(404, "Film not found")
+
+    from app.services.workdir import (
+        uploads_dir as get_uploads_dir,
+        work_dir as get_work_dir,
+        output_dir as get_output_dir,
+    )
+    roots = [get_uploads_dir(film_id), get_work_dir(film_id), get_output_dir(film_id)]
+
+    file_path = _resolve_subtitle_file(roots, body.path)
+    return _parse_subtitle_content_file(file_path)
+
+
+@router.get("/{film_id}/subtitles/content")
+async def read_subtitle_content_get(
+    film_id: str,
+    path: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """GET variant of ``read_subtitle_content`` for simple <track>/fetch usage."""
+    film = await session.get(Film, film_id)
+    if not film:
+        raise HTTPException(404, "Film not found")
+
+    from app.services.workdir import (
+        uploads_dir as get_uploads_dir,
+        work_dir as get_work_dir,
+        output_dir as get_output_dir,
+    )
+    roots = [get_uploads_dir(film_id), get_work_dir(film_id), get_output_dir(film_id)]
+
+    file_path = _resolve_subtitle_file(roots, path)
+    return _parse_subtitle_content_file(file_path)
+
+
+@router.get("/{film_id}/subtitles/compare", response_model=List[CompareSubtitleOut])
+async def list_subtitles_for_compare(
+    film_id: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    List every subtitle file available for side-by-side comparison.
+
+    Merges the three managed roots:
+      - uploads  (user-uploaded originals)
+      - work     (extracted / whisper / synced)
+      - output   (translation versions)
+
+    Each entry carries {path, label, source, lang}. ``path`` is an absolute
+    path usable by POST/GET /api/films/{id}/subtitles/content. ``lang`` is
+    detected from the filename via ``parse_subtitle_filename`` when possible.
+    """
+    film = await session.get(Film, film_id)
+    if not film:
+        raise HTTPException(404, "Film not found")
+
+    from app.services.workdir import (
+        uploads_dir as get_uploads_dir,
+        output_dir as get_output_dir,
+        work_dir as get_work_dir,
+        extracted_subs_dir,
+        whisper_dir,
+        sync_dir,
+    )
+    from app.services.scanner_service import parse_subtitle_filename, SUBTITLE_EXTENSIONS
+
+    def _iter_subtitle_files(dir_path: str):
+        """Yield absolute paths of subtitle files directly inside dir_path."""
+        if not os.path.isdir(dir_path):
+            return
+        try:
+            for name in sorted(os.listdir(dir_path)):
+                if Path(name).suffix.lower() in SUBTITLE_EXTENSIONS:
+                    full = os.path.join(dir_path, name)
+                    if os.path.isfile(full):
+                        yield full
+        except OSError:
+            pass
+
+    results = []
+    seen = set()
+
+    def _add(full_path: str, source: str) -> None:
+        real = os.path.realpath(full_path)
+        if real in seen:
+            return
+        seen.add(real)
+        name = os.path.basename(real)
+        info = parse_subtitle_filename(name)
+        results.append(CompareSubtitleOut(
+            path=real,
+            label=name,
+            source=source,
+            lang=info.get("language"),
+        ))
+
+    # 1. Original uploads.
+    for p in _iter_subtitle_files(get_uploads_dir(film_id)):
+        _add(p, "upload")
+
+    # 2. Work dirs (extracted / whisper / synced + any loose file).
+    for sub_dir in (
+        extracted_subs_dir(film_id),
+        whisper_dir(film_id),
+        sync_dir(film_id),
+        get_work_dir(film_id),
+    ):
+        for p in _iter_subtitle_files(sub_dir):
+            _add(p, "work")
+
+    # 3. Translation versions.
+    for p in _iter_subtitle_files(get_output_dir(film_id)):
+        _add(p, "output")
+
+    return results
 
 
 @router.get("/{film_id}/translations")
@@ -1282,6 +1468,108 @@ async def list_translations(
     return {"film_id": film_id, "target_language": film.target_language, "versions": versions}
 
 
+# ─── WebVTT preview ────────────────────────────────────────────────────────────
+
+# WebVTT timestamps use a dot as the millisecond separator (SRT uses a comma).
+_SRT_TIMESTAMP_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2}),(\d{3})")
+
+
+def _subtitle_to_webvtt(content: str, file_path: str) -> str:
+    """Convert SRT subtitle content to WebVTT for in-browser playback.
+
+    Files that are already WebVTT (by extension or by a leading ``WEBVTT``
+    header) are served as-is. Otherwise the content is treated as SRT: a
+    ``WEBVTT`` header is prepended and every ``HH:MM:SS,mmm`` timestamp
+    becomes ``HH:MM:SS.mmm`` (comma → dot).
+    """
+    if content.startswith("\ufeff"):
+        content = content[1:]  # strip UTF-8 BOM
+    is_vtt = Path(file_path).suffix.lower() == ".vtt" or content.lstrip().startswith("WEBVTT")
+    if is_vtt:
+        return content
+    return "WEBVTT\n\n" + _SRT_TIMESTAMP_RE.sub(r"\1.\2", content)
+
+
+@router.get("/{film_id}/translations/vtt")
+async def get_translation_vtt(
+    film_id: str,
+    path: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Serve a translated subtitle as WebVTT so the in-browser player can render it.
+
+    Accepts any subtitle file inside the film's output or work directory. SRT
+    files are converted to WebVTT on the fly (``WEBVTT`` header + timestamps with
+    a dot separator); files that are already WebVTT are served unchanged.
+
+    Query params:
+        path: absolute path to the subtitle file (as returned by
+              GET /api/films/{id}/translations).
+    """
+    film = await session.get(Film, film_id)
+    if not film:
+        raise HTTPException(404, "Film not found")
+
+    from app.services.workdir import output_dir as get_output_dir, work_dir as get_work_dir
+    from app.core.fs_safety import resolve_within
+
+    roots = [get_output_dir(film_id), get_work_dir(film_id)]
+
+    file_path = None
+    for root in roots:
+        try:
+            file_path = resolve_within(root, path)
+            break
+        except ValueError:
+            continue
+    if file_path is None:
+        raise HTTPException(400, f"File not found or outside allowed directory: {path}")
+
+    if not os.path.isfile(file_path):
+        raise HTTPException(404, f"Subtitle file not found: {path}")
+
+    try:
+        with open(file_path, "r", encoding="utf-8-sig") as f:
+            content = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        logger.warning("Failed to read subtitle for VTT preview", path=file_path, error=str(e))
+        raise HTTPException(400, f"Failed to read subtitle file: {str(e)[:200]}")
+
+    vtt = _subtitle_to_webvtt(content, file_path)
+
+    return Response(
+        content=vtt,
+        media_type="text/vtt; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def _restore_backup(backup_path: Optional[str], dest_path: str) -> None:
+    """Best-effort restore of the previous subtitle after a failed install copy.
+
+    If a copy of the new SRT fails after we moved the old one to .bak, put the
+    old file back so the film never loses its previous subtitle. Never raises:
+    a failed restore is only logged (the original copy error is what matters).
+    """
+    if not backup_path:
+        return
+    try:
+        # Remove any partial destination file first, then restore the backup.
+        if os.path.isfile(dest_path):
+            os.remove(dest_path)
+        os.rename(backup_path, dest_path)
+        logger.warning(
+            "install_translation: restored previous subtitle after copy failure",
+            dest=dest_path, backup=backup_path,
+        )
+    except OSError:
+        logger.error(
+            "install_translation: failed to restore backup",
+            dest=dest_path, backup=backup_path, exc_info=True,
+        )
+
+
 @router.post("/{film_id}/translations/install")
 async def install_translation(
     film_id: str,
@@ -1300,24 +1588,45 @@ async def install_translation(
         raise HTTPException(404, "Film not found")
 
     from app.services.workdir import output_dir as get_output_dir
+    from app.core.fs_safety import resolve_within
+
+    # 1) Validate the source SRT lives inside the film's output directory.
     root = get_output_dir(film_id)
     try:
-        src_path = ensure_within(root, body.path)
+        src_path = resolve_within(root, body.path)
     except ValueError as e:
+        logger.warning("install_translation: path rejected", film_id=film_id, error=str(e))
         raise HTTPException(400, str(e))
 
     if not src_path.lower().endswith(".srt"):
         raise HTTPException(400, "Only .srt files can be installed")
 
-    # Determine the film's source directory (mounted, local, or SSH)
-    from app.services.install_service import find_film_source_dir
-    target_dir, _ = await find_film_source_dir(film, session)
-    if not target_dir or not os.path.isdir(target_dir):
-        raise HTTPException(400, "Film source directory not accessible. Check that the mount is active or the path exists.")
+    if not os.path.isfile(src_path):
+        raise HTTPException(404, f"Subtitle file not found (or no longer exists): {body.path}")
 
-    # Build the target filename with standard naming convention
-    # Use the video file's basename (without extension) as base
-    import os
+    # 2) Determine the film's source directory (mounted, local, or SSH).
+    from app.services.install_service import find_film_source_dir
+    try:
+        target_dir, _ = await find_film_source_dir(film, session)
+    except ValueError as e:
+        # e.g. SSH host-key verification failure in strict mode
+        logger.warning("install_translation: source lookup rejected", film_id=film_id, error=str(e))
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.error(
+            "install_translation: source lookup failed",
+            film_id=film_id, error=str(e), exc_info=True,
+        )
+        raise HTTPException(502, f"Film source directory unavailable (mount or SSH error): {e}")
+
+    if not target_dir or not os.path.isdir(target_dir):
+        raise HTTPException(
+            409,
+            "Film source directory not accessible. Check that the mount is active or the path exists.",
+        )
+
+    # 3) Build the target filename with the standard naming convention.
+    # Use the video file's basename (without extension) as base.
     if not film.video_path:
         raise HTTPException(400, "Film has no video_path — cannot determine install location")
     video_basename = os.path.splitext(os.path.basename(film.video_path))[0]
@@ -1328,16 +1637,35 @@ async def install_translation(
     dest_name = f"{video_basename}.{lang3}.srt"
     dest_path = os.path.join(target_dir, dest_name)
 
-    # Check for existing subtitle and warn
-    existing = None
-    if os.path.isfile(dest_path):
-        # Rename existing to .bak
-        bak_path = dest_path + ".bak"
-        os.rename(dest_path, bak_path)
-        existing = bak_path
-
+    # 4) Move any existing subtitle aside, then copy the new one in.
     import shutil
-    shutil.copy2(src_path, dest_path)
+    existing = None
+    bak_path = dest_path + ".bak"
+    try:
+        if os.path.isfile(dest_path):
+            os.rename(dest_path, bak_path)
+            existing = bak_path
+    except PermissionError as e:
+        logger.error("install_translation: rename denied", film_id=film_id, dest=dest_path, error=str(e))
+        raise HTTPException(403, f"Permission denied in the film source directory ({target_dir}): {e}")
+    except OSError as e:
+        logger.error("install_translation: rename failed", film_id=film_id, dest=dest_path, error=str(e), exc_info=True)
+        raise HTTPException(502, f"Cannot write to the film source directory. Check that the mount is active: {e}")
+
+    try:
+        shutil.copy2(src_path, dest_path)
+    except PermissionError as e:
+        logger.error("install_translation: copy denied", film_id=film_id, dest=dest_path, error=str(e))
+        # Restore the previous subtitle we moved aside.
+        _restore_backup(existing, dest_path)
+        raise HTTPException(403, f"Permission denied writing to the film source directory ({target_dir}): {e}")
+    except OSError as e:
+        logger.error(
+            "install_translation: copy failed",
+            film_id=film_id, dest=dest_path, error=str(e), exc_info=True,
+        )
+        _restore_backup(existing, dest_path)
+        raise HTTPException(502, f"Failed to write subtitle to the film source directory. Check that the mount is active and writable: {e}")
 
     logger.info("Translation installed", film_id=film_id, dest=dest_path, existing_backup=existing)
 

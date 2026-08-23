@@ -53,11 +53,14 @@ def safe_upload_path(root_dir: str, filename: str) -> str:
     return target
 
 
-def ensure_within(allowed_root: str, user_path: str) -> str:
-    """Validate that `user_path` is a real file strictly inside `allowed_root`.
+def resolve_within(allowed_root: str, user_path: str) -> str:
+    """Validate that `user_path` resolves strictly inside `allowed_root`.
 
     Resolves symlinks (realpath) on both sides so that `..` traversal and
-    symlink escapes are rejected. Raises ValueError on any violation.
+    symlink escapes are rejected. Unlike :func:`ensure_within`, the target does
+    NOT need to exist yet — the caller may then answer 404 for a missing file
+    and 400 for a containment violation separately. Raises ValueError on any
+    violation.
 
     Returns the resolved absolute path on success.
     """
@@ -72,6 +75,18 @@ def ensure_within(allowed_root: str, user_path: str) -> str:
     if target != root and not target.startswith(root + os.sep):
         raise ValueError(f"Path is outside the allowed directory: {user_path}")
 
+    return target
+
+
+def ensure_within(allowed_root: str, user_path: str) -> str:
+    """Validate that `user_path` is a real file strictly inside `allowed_root`.
+
+    Resolves symlinks (realpath) on both sides so that `..` traversal and
+    symlink escapes are rejected. Raises ValueError on any violation.
+
+    Returns the resolved absolute path on success.
+    """
+    target = resolve_within(allowed_root, user_path)
     if not os.path.isfile(target):
         raise ValueError(f"Not a file: {user_path}")
 

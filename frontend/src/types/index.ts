@@ -160,6 +160,15 @@ export interface TranslationVersion {
   created: string;
 }
 
+// ─── Subtitle comparison ───────────────────────────────────────
+
+export interface CompareSubtitle {
+  path: string;
+  label: string;
+  source: 'upload' | 'work' | 'output';
+  lang: string | null;
+}
+
 // ─── Subtitle lines ───────────────────────────────────────────
 
 export interface SubtitleLine {

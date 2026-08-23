@@ -82,6 +82,20 @@ export function useTaskContent(taskId: string | null) {
  * Stops polling automatically when the task reaches a terminal state.
  * Returns the live lines, loading/error state, the current task status, and progress.
  */
+const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled'];
+
+/**
+ * Polls task content (SRT lines) every `intervalMs`.
+ *
+ * The polling loop starts immediately on mount and is decoupled from the
+ * task status: the draft file only exists while the task is actually
+ * translating/refining, so gating the content polling on `isActive` (i.e. on
+ * a non-null, non-terminal `progress`) meant that when the page opened before
+ * the backend had committed a progress row, only a single early fetch ran —
+ * which, before the draft existed, returned [] and stopped, leaving the page
+ * permanently empty. We now keep polling from mount and stop ONLY once the
+ * task reaches a terminal state (and skip the fetch entirely then).
+ */
 export function useLiveTranslation(taskId: string, intervalMs = 2500) {
   const [lines, setLines] = useState<SubtitleLine[]>([]);
   const [loading, setLoading] = useState(true);
@@ -90,7 +104,8 @@ export function useLiveTranslation(taskId: string, intervalMs = 2500) {
   // Use the existing polling hook for status/progress
   const { progress } = useTaskPolling(taskId, 2000);
 
-  const isActive = progress !== null && !['completed', 'failed', 'cancelled'].includes(progress.status);
+  const isActive = progress !== null && !TERMINAL_STATUSES.includes(progress.status);
+  const isTerminal = progress !== null && TERMINAL_STATUSES.includes(progress.status);
 
   useEffect(() => {
     if (!taskId) return;
@@ -111,19 +126,18 @@ export function useLiveTranslation(taskId: string, intervalMs = 2500) {
       }
     };
 
-    fetchLines(); // immediate first call
-
-    // Only poll while the task is active
-    if (isActive) {
+    // Do not poll once the task is terminal — the content won't change and
+    // the backend may 404/409 a completed task without an output yet.
+    if (!isTerminal) {
+      fetchLines(); // immediate first call, regardless of progress being null
       const interval = setInterval(fetchLines, intervalMs);
       return () => {
         cancelled = true;
         clearInterval(interval);
       };
-    } else {
-      return () => { cancelled = true; };
     }
-  }, [taskId, isActive, intervalMs]);
+    return () => { cancelled = true; };
+  }, [taskId, intervalMs, isTerminal]);
 
   return {
     lines,
@@ -264,7 +278,20 @@ export function useTaskEventStream(taskId: string) {
 
     const es = api.taskEventStream(taskId);
 
-    es.onopen = () => setConnected(true);
+    es.onopen = () => {
+      setConnected(true);
+      // Replay the current draft at SSE connection. The per-task SSE hub only
+      // forwards events published *after* we connect (real-time only, no
+      // history), so opening the page mid/pre-processing would otherwise show
+      // an empty list. Fetch the latest content once on connect to seed the view.
+      api.fetchTaskContent(taskId)
+        .then((content) => {
+          if (content && content.length) setLines(content);
+        })
+        .catch(() => {
+          // No draft yet (pre-processing) — the polling hook will fill it in.
+        });
+    };
 
     es.onmessage = (event) => {
       let data: any;

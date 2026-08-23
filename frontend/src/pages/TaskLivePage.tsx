@@ -32,12 +32,22 @@ export default function TaskLivePage() {
   // stays empty. In that case fall back to pollLines so the page still shows
   // the translated lines instead of "0 ligne".
   const hasStreamData = stream.connected && stream.lines.length > 0;
-  const lines = hasStreamData ? stream.lines : pollLines;
+  // Prefer the most complete source: the per-task SSE hub never replays past
+  // events, so it may only hold a partial set of lines (or none if we opened
+  // mid/pre-processing), while the polling source returns the full draft.
+  // Fall back to the stream only when it actually carries more lines.
+  const lines = pollLines.length > stream.lines.length ? pollLines : stream.lines;
   const taskStatus = stream.taskStatus ?? pollStatus ?? task?.status ?? null;
   const progress = hasStreamData ? stream.progress : pollProgress;
   const isCancelled = stream.isCancelled || taskStatus === 'cancelled';
   const isTerminal = taskStatus === 'completed' || taskStatus === 'failed' || isCancelled;
   const isActive = (hasStreamData ? stream.isActive : pollIsActive) && !isCancelled;
+
+  // Pre-processing stages: the draft only exists from the translating step on,
+  // so these states have nothing to show yet — display an explicit message
+  // instead of a misleading "0 ligne / Aucune ligne de sous-titre".
+  const PREPROCESSING_STATUSES = ['pending', 'extracting', 'transcribing', 'analyzing_context', 'syncing', 'rescanning', 'installing'];
+  const isPreprocessing = !isTerminal && PREPROCESSING_STATUSES.includes(taskStatus ?? '');
 
   const showCancel =
     taskStatus === 'translating' ||
@@ -244,8 +254,19 @@ export default function TaskLivePage() {
         </div>
       )}
 
-      {/* Live subtitle viewer */}
-      <SubtitleViewer lines={lines} loading={contentLoading && isActive} />
+      {/* Live subtitle viewer — or an explicit pre-processing state */}
+      {isPreprocessing ? (
+        <div className="glass-card p-6 text-center space-y-3">
+          <Loader2 className="w-8 h-8 text-brand-400 animate-spin mx-auto" />
+          <p className="text-sm font-medium text-gray-200">Prétraitement en cours…</p>
+          <p className="text-sm text-gray-500 max-w-md mx-auto">
+            Préparation et analyse du contenu. Les sous-titres traduits
+            apparaîtront dès que la traduction débutera.
+          </p>
+        </div>
+      ) : (
+        <SubtitleViewer lines={lines} loading={contentLoading && isActive} />
+      )}
 
       {/* Active polling indicator */}
       {isActive && (

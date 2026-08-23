@@ -20,6 +20,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/**
+ * Extract a readable message from a request() error.
+ * request() throws `API <status>: <body>` where <body> is usually FastAPI's
+ * `{"detail": "..."}` JSON — surface the detail string when possible.
+ */
+export function getApiErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const m = raw.match(/^API \d+: ([\s\S]*)$/);
+  if (!m) return raw;
+  try {
+    const parsed = JSON.parse(m[1]);
+    if (parsed && typeof parsed.detail === 'string') return parsed.detail;
+  } catch { /* body wasn't JSON */ }
+  return m[1];
+}
+
 import type { Film, FilmCreate } from '../types';
 
 export const api = {
@@ -64,6 +80,13 @@ export const api = {
     request<{ status: string; film_id: string; model: string }>(`/films/${filmId}/transcribe?model_size=${modelSize || 'medium'}${language ? `&language=${language}` : ''}`, { method: 'POST' }),
   syncSubtitles: (filmId: string, subtitlePath: string, modelSize?: string) =>
     request<{ status: string; film_id: string }>(`/films/${filmId}/sync-subtitles?subtitle_path=${encodeURIComponent(subtitlePath)}&model_size=${modelSize || 'medium'}`, { method: 'POST' }),
+  // Reference mode: re-align subtitle_path onto the timings of reference_path
+  // (synchronous, text untouched). Returns the written .synced.srt path + stats.
+  syncSubtitleWithReference: (filmId: string, subtitlePath: string, referencePath: string) =>
+    request<SyncReferenceResult>(`/films/${filmId}/sync-subtitles`, {
+      method: 'POST',
+      body: JSON.stringify({ subtitle_path: subtitlePath, reference_path: referencePath }),
+    }),
 
   // Embedded tracks
   getFilmTracks: (filmId: string) =>
@@ -161,4 +184,4 @@ export const api = {
     ),
 };
 
-import type { Character, Task, TaskProgress, GlossaryEntry, Setting, ExistingSubtitle, TrackInfo, ExtractedTrack, WorkFiles, TranslationVersion, SubtitleLine, CompareSubtitle } from '../types';
+import type { Character, Task, TaskProgress, GlossaryEntry, Setting, ExistingSubtitle, TrackInfo, ExtractedTrack, WorkFiles, TranslationVersion, SubtitleLine, CompareSubtitle, SyncReferenceResult } from '../types';

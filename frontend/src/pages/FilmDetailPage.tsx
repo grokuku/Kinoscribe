@@ -7,12 +7,12 @@ import {
   HardDriveDownload, Disc, Clock, Play, Eye,
 } from 'lucide-react';
 import { useFilm, useTasks, useActiveTaskPolling, useTaskContent } from '../hooks/useApi';
-import { api } from '../api/client';
+import { api, getApiErrorMessage } from '../api/client';
 import { StatusBadge, TaskProgressBar } from '../components/TaskStatus';
 import SubtitleUploader from '../components/SubtitleUploader';
 import SubtitleViewer from '../components/SubtitleViewer';
 import SubtitleCompareViewer from '../components/SubtitleCompareViewer';
-import type { Task, Character, GlossaryEntry, ExistingSubtitle, TrackInfo, TranslationVersion, SubtitleLine } from '../types';
+import type { Task, Character, GlossaryEntry, ExistingSubtitle, TrackInfo, TranslationVersion, SubtitleLine, CompareSubtitle } from '../types';
 
 // ─── Toast / Confirm system ──────────────────────────────────────────────
 
@@ -64,6 +64,9 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   extract_audio: 'Extraction audio', analyze: 'Analyse contextuelle',
   pipeline: 'Pipeline complet',
 };
+const SOURCE_LABELS: Record<string, string> = {
+  upload: 'Original', work: 'Extrait / Whisper', output: 'Traduction',
+};
 
 // ─── Subtitle helpers ────────────────────────────────────────────────────
 
@@ -112,6 +115,10 @@ export default function FilmDetailPage() {
   const [previewVersionPath, setPreviewVersionPath] = useState<string | null>(null);
   const [previewVersionContent, setPreviewVersionContent] = useState<SubtitleLine[] | null>(null);
   const [previewVersionLoading, setPreviewVersionLoading] = useState(false);
+  // ── Reference-resync panel (inside the version preview modal) ──
+  const [resyncPanelOpen, setResyncPanelOpen] = useState(false);
+  const [resyncPresetRef, setResyncPresetRef] = useState<string | undefined>(undefined);
+  const [resyncLaunching, setResyncLaunching] = useState(false);
   const { data: taskContentLines, loading: taskContentLoading } = useTaskContent(previewTaskId);
   const [open, setOpen] = useState<Record<string, boolean>>({ subs: true, tracks: false, whisper: false, video: false, pipeline: false, translations: false });
   const [pipelineDialog, setPipelineDialog] = useState(false);
@@ -322,7 +329,42 @@ export default function FilmDetailPage() {
     setPreviewTaskId(null);
     setPreviewVersionPath(null);
     setPreviewVersionContent(null);
+    setResyncPanelOpen(false);
+    setResyncPresetRef(undefined);
   }, []);
+
+  // ── Reference-resync handlers (version preview modal) ──
+  const toggleResyncPanel = useCallback(() => {
+    setResyncPresetRef(undefined);
+    setResyncPanelOpen(o => !o);
+  }, []);
+
+  const handleUseAsReference = useCallback((refPath: string) => {
+    setResyncPresetRef(refPath);
+    setResyncPanelOpen(true);
+  }, []);
+
+  const handleResyncLaunch = async (referencePath: string) => {
+    if (!id || !previewVersionPath || !referencePath) return;
+    setResyncLaunching(true);
+    try {
+      const r = await api.syncSubtitleWithReference(id, previewVersionPath, referencePath);
+      const strat = r.strategy ? ` (stratégie ${r.strategy})` : '';
+      toast.success(`${r.matched_count}/${r.entries_count} lignes recalées${strat}`);
+      setResyncPanelOpen(false);
+      setResyncPresetRef(undefined);
+      // Reload the lists so the new .synced.srt shows up everywhere.
+      api.listTranslations(id).then(res => setTranslations(res.versions)).catch(() => {});
+      // Open the produced file directly: /translations/content accepts work-dir
+      // files, and switching currentPath makes the comparator reload its own
+      // options — the synced file becomes selectable as comparison/reference.
+      await openVersionPreview(r.output_path);
+    } catch (e: unknown) {
+      toast.error('Erreur resynchronisation : ' + getApiErrorMessage(e));
+    } finally {
+      setResyncLaunching(false);
+    }
+  };
 
   const handleDelete = async () => {
     if (!await confirm('Supprimer ce film ?')) return;
@@ -392,11 +434,35 @@ export default function FilmDetailPage() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.06]">
-              <h3 className="text-lg font-semibold text-gray-100">Aperçu du sous-titre</h3>
-              <button onClick={closePreview} className="btn-ghost p-1.5">
-                <X className="w-5 h-5" />
-              </button>
+              <h3 className="text-lg font-semibold text-gray-100 truncate pr-3">Aperçu du sous-titre</h3>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  onClick={toggleResyncPanel}
+                  disabled={resyncLaunching}
+                  className={`btn-secondary !text-xs !px-3 ${resyncPanelOpen ? '!border-brand-500/40 !text-brand-300' : ''}`}
+                  title="Recaler les timings de ce sous-titre sur une référence validée"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  Resynchroniser
+                </button>
+                <button onClick={closePreview} className="btn-ghost p-1.5">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
+            {resyncPanelOpen && previewVersionPath && (
+              <ResyncReferencePanel
+                filmId={id!}
+                targetPath={previewVersionPath}
+                targetFilename={translations.find(v => v.path === previewVersionPath)?.filename
+                  ?? previewVersionPath.split('/').pop()
+                  ?? previewVersionPath}
+                initialReference={resyncPresetRef}
+                launching={resyncLaunching}
+                onLaunch={handleResyncLaunch}
+                onClose={() => setResyncPanelOpen(false)}
+              />
+            )}
             <div className="overflow-y-auto flex-1 p-6 pt-4">
               {previewVersionLoading && (
                 <div className="flex items-center justify-center py-16">
@@ -408,7 +474,9 @@ export default function FilmDetailPage() {
                   filmId={id!}
                   primaryLines={previewVersionContent}
                   currentPath={previewVersionPath}
-                  primaryLabel={translations.find(v => v.path === previewVersionPath)?.filename}
+                  primaryLabel={translations.find(v => v.path === previewVersionPath)?.filename
+                    ?? previewVersionPath.split('/').pop()}
+                  onUseAsReference={handleUseAsReference}
                 />
               )}
               {!previewVersionLoading && !previewVersionContent && (
@@ -824,6 +892,100 @@ function PipelineDialog({ open, onClose, onLaunch, steps, setStep }: {
           <button onClick={onClose} className="px-4 py-2 text-sm rounded-lg bg-gray-700 text-gray-300 hover:bg-gray-600 transition">Annuler</button>
           <button onClick={onLaunch} className="px-4 py-2 text-sm rounded-lg bg-brand-500 text-white hover:bg-brand-600 transition">Lancer</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Resync reference panel (inline, inside the version preview modal) ────
+
+/**
+ * Small inline panel to resync the viewed subtitle's timings onto a validated
+ * reference subtitle. The target is fixed (the file being previewed); the user
+ * only picks a reference among the film's other subtitles (uploads / work /
+ * output), target excluded. Text is never modified — only timings.
+ */
+function ResyncReferencePanel({ filmId, targetPath, targetFilename, initialReference, launching, onLaunch, onClose }: {
+  filmId: string;
+  targetPath: string;
+  targetFilename: string;
+  /** Pre-selected reference (when opened from "Utiliser comme référence"). */
+  initialReference?: string;
+  launching: boolean;
+  onLaunch: (referencePath: string) => void;
+  onClose: () => void;
+}) {
+  const [options, setOptions] = useState<CompareSubtitle[]>([]);
+  const [loadingOptions, setLoadingOptions] = useState(true);
+  const [referencePath, setReferencePath] = useState(initialReference || '');
+
+  // Reference candidates: every compare-listed subtitle except the target.
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingOptions(true);
+    api.listCompareSubtitles(filmId)
+      .then(items => { if (!cancelled) setOptions(items.filter(i => i.path !== targetPath)); })
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setLoadingOptions(false); });
+    return () => { cancelled = true; };
+  }, [filmId, targetPath]);
+
+  return (
+    <div className="px-6 py-4 border-b border-white/[0.06] bg-white/[0.02] space-y-3">
+      <p className="text-xs text-gray-400">
+        Recadre les timings de ce sous-titre sur ceux d'une référence validée. Le texte n'est pas modifié.
+      </p>
+      <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr] items-center gap-1 sm:gap-3">
+        <label htmlFor="resync-target" className="text-xs text-gray-500">Fichier cible</label>
+        <input
+          id="resync-target"
+          value={targetFilename}
+          readOnly
+          className="input-field !py-1.5 !text-xs opacity-60 cursor-default"
+        />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr] items-center gap-1 sm:gap-3">
+        <label htmlFor="resync-reference" className="text-xs text-gray-500">Sous-titre de référence</label>
+        <select
+          id="resync-reference"
+          value={referencePath}
+          onChange={e => setReferencePath(e.target.value)}
+          disabled={loadingOptions || launching}
+          className="select-field !py-1.5 !text-xs"
+        >
+          <option value="">
+            {loadingOptions
+              ? 'Chargement…'
+              : options.length
+                ? '— Choisir une référence —'
+                : 'Aucun autre sous-titre disponible'}
+          </option>
+          {options.map(o => {
+            const lang = o.lang && o.lang !== 'und' ? o.lang : '';
+            const langName = lang ? (LANG_NAMES[lang] || lang.toUpperCase()) : '';
+            return (
+              <option key={o.path} value={o.path}>
+                {o.label}{langName ? ` · ${langName}` : ''} · {SOURCE_LABELS[o.source] || o.source}
+              </option>
+            );
+          })}
+        </select>
+      </div>
+      <div className="flex justify-end gap-2 pt-1">
+        <button onClick={onClose} disabled={launching} className="btn-secondary !text-xs">
+          Annuler
+        </button>
+        <button
+          onClick={() => onLaunch(referencePath)}
+          disabled={!referencePath || launching}
+          className="btn-primary !text-xs"
+          title={!referencePath ? 'Choisissez d\'abord un sous-titre de référence' : ''}
+        >
+          {launching
+            ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            : <Clock className="w-3.5 h-3.5" />}
+          {launching ? 'Resynchronisation…' : 'Lancer la resynchronisation'}
+        </button>
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { AlertCircle, Clock, Loader2 } from 'lucide-react';
 import type { SubtitleLine, CompareSubtitle } from '../types';
 import { api } from '../api/client';
 import SubtitleViewer from './SubtitleViewer';
@@ -141,6 +141,9 @@ interface SubtitleCompareViewerProps {
   currentPath: string;
   /** Filename of the translation currently being viewed (left column header). */
   primaryLabel?: string;
+  /** Optional: called with the selected comparison path — lets the parent open
+   *  its resync panel with this file pre-selected as reference. */
+  onUseAsReference?: (path: string) => void;
 }
 
 export default function SubtitleCompareViewer({
@@ -148,6 +151,7 @@ export default function SubtitleCompareViewer({
   primaryLines,
   currentPath,
   primaryLabel,
+  onUseAsReference,
 }: SubtitleCompareViewerProps) {
   const [options, setOptions] = useState<CompareSubtitle[]>([]);
   const [selectedPath, setSelectedPath] = useState('');
@@ -247,6 +251,16 @@ export default function SubtitleCompareViewer({
             );
           })}
         </select>
+        {isComparing && onUseAsReference && (
+          <button
+            onClick={() => onUseAsReference(selectedPath)}
+            className="btn-secondary !py-1.5 !text-xs shrink-0"
+            title="Recaler les timings de ce sous-titre sur cette référence"
+          >
+            <Clock className="w-3 h-3" />
+            <span className="hidden sm:inline">Utiliser comme référence</span>
+          </button>
+        )}
       </div>
 
       {options.length === 0 && (

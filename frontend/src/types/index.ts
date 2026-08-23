@@ -169,6 +169,22 @@ export interface CompareSubtitle {
   lang: string | null;
 }
 
+// ─── Reference-subtitle resync ────────────────────────────────
+
+export interface SyncReferenceResult {
+  /** Absolute path of the written "<stem>.synced.srt" (film work dir). */
+  output_path: string;
+  entries_count: number;
+  matched_count: number;
+  retained_count: number;
+  /** Always "reference" for this endpoint variant. */
+  mode: string;
+  /** "1:1" or "two_pointer". */
+  strategy?: string;
+  /** Global offset applied to orphan lines, in ms (0 = none). */
+  offset_ms?: number;
+}
+
 // ─── Subtitle lines ───────────────────────────────────────────
 
 export interface SubtitleLine {

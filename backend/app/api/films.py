@@ -13,11 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
 from app.core.logging import get_logger
 from app.models.database import Film, Character
-from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut, CompareSubtitleOut, TranslationContentRequest, InstallTranslationRequest
+from app.models.schemas import FilmCreate, FilmOut, CharacterOut, GlossaryEntryOut, ExistingSubtitleOut, CompareSubtitleOut, TranslationContentRequest, InstallTranslationRequest, SyncReferenceRequest
 from app.core.fs_safety import ensure_within, resolve_within
 
 import os
 import re
+import time
 import mimetypes
 from pathlib import Path
 
@@ -905,16 +906,38 @@ async def sync_subtitles(
     film_id: str,
     subtitle_path: str = "",
     model_size: str = "medium",
+    body: Optional[SyncReferenceRequest] = None,
     session: AsyncSession = Depends(get_session),
 ):
     """
-    Re-sync existing subtitles using Whisper for perfect timing.
-    Reads the existing .srt, transcribes audio with Whisper, and re-aligns timestamps.
+    Re-sync existing subtitles for perfect timing.
+
+    Two modes are supported, selected automatically:
+
+    * **Whisper mode** (legacy / default): reads the existing .srt, transcribes
+      the film's audio with Whisper, and re-aligns the timestamps. Triggered
+      when no JSON body with a ``reference_path`` is supplied — the target is
+      the ``subtitle_path`` query parameter.
+    * **Reference mode**: re-aligns the *target* ``subtitle_path`` onto the
+      validated timings of a *reference* subtitle, synchronously, without any
+      audio/Whisper work. Triggered by a JSON body
+      ``{"subtitle_path": ..., "reference_path": ...}``.
+
+    In both modes text is never modified — only start/end timings.
     """
     film = await session.get(Film, film_id)
     if not film:
         raise HTTPException(404, "Film not found")
 
+    # Reference-subtitle resync mode (synchronous, no video/audio required).
+    if body is not None and (body.subtitle_path or body.reference_path):
+        return _sync_to_reference_mode(
+            film,
+            target_path=body.subtitle_path or subtitle_path,
+            reference_path=body.reference_path or "",
+        )
+
+    # ── Whisper mode (legacy / default) ─────────────────────────────────────
     if not film.video_path:
         raise HTTPException(400, "No video file found for this film.")
 
@@ -971,6 +994,102 @@ async def sync_subtitles(
 
     asyncio.create_task(_run_sync())
     return {"status": "syncing", "film_id": film_id}
+
+
+def _unique_sync_path(out_dir: str, base_name: str) -> str:
+    """Return ``out_dir/base_name``, timestamped when it already exists.
+
+    Mirrors the Whisper mode naming convention (``<stem>.synced.srt``) while
+    guaranteeing we never overwrite an existing synced file.
+    """
+    candidate = os.path.join(out_dir, base_name)
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(base_name)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    return os.path.join(out_dir, f"{stem}.{ts}{ext}")
+
+
+def _sync_to_reference_mode(
+    film: Film,
+    target_path: str,
+    reference_path: str,
+) -> dict:
+    """Resync a target subtitle onto a validated reference subtitle.
+
+    Synchronous and CPU-light (no audio / Whisper). Validates both paths with
+    ``resolve_within`` against the film's managed roots (work, output, uploads,
+    legacy data/uploads, film source dir), parses both files via
+    ``SubtitleService.parse_file``, aligns with
+    ``subtitle_sync_service.sync_to_reference`` and writes the result to the
+    film's work dir as ``<stem>.synced.srt``.
+
+    Returns the response payload: ``{output_path, entries_count, matched_count,
+    retained_count, mode, strategy, offset_ms}``.
+    """
+    if not target_path or not target_path.strip():
+        raise HTTPException(400, "subtitle_path is required")
+    if not reference_path or not reference_path.strip():
+        raise HTTPException(400, "reference_path is required")
+
+    from app.services.workdir import (
+        work_dir as get_work_dir, output_dir as get_output_dir,
+        uploads_dir as get_uploads_dir,
+    )
+    roots = [get_work_dir(film.id), get_output_dir(film.id), get_uploads_dir(film.id)]
+    # Legacy compat: files still under data/uploads/{film_id}/ are allowed
+    # (mirrors the Whisper-mode validation above).
+    roots.append(os.path.join("data", "uploads"))
+    if film.path and os.path.isdir(film.path):
+        roots.append(film.path)
+
+    # resolve_within → 400 outside every root; 404 when the file does not exist.
+    target_resolved = _resolve_subtitle_file(roots, target_path)
+    reference_resolved = _resolve_subtitle_file(roots, reference_path)
+
+    from app.services.subtitle_service import SubtitleService
+    svc = SubtitleService()
+    try:
+        target_parsed = svc.parse_file(target_resolved)
+        reference_parsed = svc.parse_file(reference_resolved)
+    except FileNotFoundError as e:
+        raise HTTPException(404, f"Subtitle file not found: {e}")
+    except Exception as e:
+        raise HTTPException(400, f"Failed to parse subtitle file: {str(e)[:200]}")
+
+    from app.services.subtitle_sync_service import sync_to_reference
+    result = sync_to_reference(target_parsed.lines, reference_parsed.lines)
+
+    out_dir = get_work_dir(film.id)
+    stem = Path(target_resolved).stem
+    output_path = _unique_sync_path(out_dir, f"{stem}.synced.srt")
+    try:
+        svc.write_srt(list(result), output_path)
+    except Exception as e:
+        logger.error("Reference sync write failed", film_id=film.id, error=str(e))
+        raise HTTPException(500, f"Failed to write synced subtitle: {str(e)[:200]}")
+
+    logger.info(
+        "Reference subtitle sync complete",
+        film_id=film.id,
+        target=target_resolved,
+        reference=reference_resolved,
+        output=output_path,
+        entries=result.entries_count,
+        matched=result.matched_count,
+        retained=result.retained_count,
+        strategy=result.strategy,
+        offset_ms=result.offset_ms,
+    )
+    return {
+        "output_path": output_path,
+        "entries_count": result.entries_count,
+        "matched_count": result.matched_count,
+        "retained_count": result.retained_count,
+        "mode": "reference",
+        "strategy": result.strategy,
+        "offset_ms": result.offset_ms,
+    }
 
 
 # ─── Embedded tracks ──────────────────────────────────────────────────────────

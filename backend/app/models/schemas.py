@@ -172,6 +172,20 @@ class InstallTranslationRequest(BaseModel):
     path: str
 
 
+class SyncReferenceRequest(BaseModel):
+    """Optional JSON body for POST /api/films/{id}/sync-subtitles.
+
+    Enables the *reference-subtitle* resync mode: the target ``subtitle_path``
+    is re-aligned onto the validated timings of ``reference_path``. Text is
+    never modified, only start/end timings.
+
+    When no JSON body (or an empty one) is sent, the legacy Whisper mode is
+    used with the ``subtitle_path`` query parameter.
+    """
+    subtitle_path: Optional[str] = None
+    reference_path: Optional[str] = None
+
+
 # ─── Libraries & Sources ──────────────────────────────────────────────────────
 
 class LibrarySourceCreate(BaseModel):
